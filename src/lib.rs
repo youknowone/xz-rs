@@ -101,6 +101,27 @@ pub(crate) mod sys {
 pub(crate) mod sys {
     pub(crate) use xz_sys::*;
 
+    /// The crate calls this with references and a slice. This backend takes
+    /// pointers and a length, so the adapter takes them from those.
+    pub(crate) unsafe fn lzma_index_buffer_decode(
+        i: &mut *mut lzma_index,
+        memlimit: &mut u64,
+        allocator: *const lzma_allocator,
+        input: &[u8],
+        in_pos: &mut usize,
+    ) -> lzma_ret {
+        unsafe {
+            xz_sys::lzma_index_buffer_decode(
+                i,
+                memlimit,
+                allocator,
+                input.as_ptr(),
+                in_pos,
+                input.len(),
+            )
+        }
+    }
+
     /// The crate calls these with a slice. This backend takes a pointer to an
     /// array that `LZMA_VLI_UNKNOWN` ends, as `Filters` keeps it.
     pub(crate) unsafe fn lzma_stream_encoder(
@@ -208,6 +229,27 @@ pub(crate) mod sys {
 #[cfg(feature = "liblzma-sys")]
 pub(crate) mod sys {
     pub(crate) use liblzma_sys::*;
+
+    /// The crate calls this with references and a slice. This backend takes
+    /// pointers and a length, so the adapter takes them from those.
+    pub(crate) unsafe fn lzma_index_buffer_decode(
+        i: &mut *mut lzma_index,
+        memlimit: &mut u64,
+        allocator: *const lzma_allocator,
+        input: &[u8],
+        in_pos: &mut usize,
+    ) -> lzma_ret {
+        unsafe {
+            liblzma_sys::lzma_index_buffer_decode(
+                i,
+                memlimit,
+                allocator,
+                input.as_ptr(),
+                in_pos,
+                input.len(),
+            )
+        }
+    }
 
     /// The crate calls these with a slice. This backend takes a pointer to an
     /// array that `LZMA_VLI_UNKNOWN` ends, as `Filters` keeps it.
@@ -409,9 +451,8 @@ pub fn uncompressed_size<R: Read + Seek>(mut source: R) -> io::Result<u64> {
             &mut i,
             &mut memlimit,
             std::ptr::null(),
-            buf.as_ptr(),
+            &buf,
             &mut in_pos,
-            buf.len(),
         );
 
         if ret != sys::LZMA_OK {

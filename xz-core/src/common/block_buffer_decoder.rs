@@ -1,22 +1,20 @@
 use crate::types::*;
+use core::mem::MaybeUninit;
 use core::ptr::NonNull;
+/// `in_pos` and `out_pos` advance past what was decoded on success and stay
+/// where they were otherwise.
+///
+/// # Safety
+/// `block.filters` must be NULL or a chain that `LZMA_VLI_UNKNOWN` ends.
 pub unsafe fn lzma_block_buffer_decode(
     block: &mut lzma_block,
     allocator: *const lzma_allocator,
-    input: *const u8,
-    in_pos: *mut size_t,
-    in_size: size_t,
-    out: *mut u8,
-    out_pos: *mut size_t,
-    out_size: size_t,
+    input: &[u8],
+    in_pos: &mut size_t,
+    out: &mut [MaybeUninit<u8>],
+    out_pos: &mut size_t,
 ) -> lzma_ret {
-    if in_pos.is_null()
-        || input.is_null() && *in_pos != in_size
-        || *in_pos > in_size
-        || out_pos.is_null()
-        || out.is_null() && *out_pos != out_size
-        || *out_pos > out_size
-    {
+    if *in_pos > input.len() || *out_pos > out.len() {
         return LZMA_PROG_ERROR;
     }
     let mut block_decoder: lzma_next_coder = LZMA_NEXT_CODER_INIT;
@@ -30,19 +28,19 @@ pub unsafe fn lzma_block_buffer_decode(
         let out_start: size_t = *out_pos;
         ret = block_decoder.code(
             allocator,
-            input,
+            input.as_ptr(),
             in_pos,
-            in_size,
-            out,
+            input.len(),
+            out.as_mut_ptr().cast(),
             out_pos,
-            out_size,
+            out.len(),
             LZMA_FINISH,
         );
         if ret == LZMA_STREAM_END {
             ret = LZMA_OK;
         } else {
             if ret == LZMA_OK {
-                if *in_pos == in_size {
+                if *in_pos == input.len() {
                     ret = LZMA_DATA_ERROR;
                 } else {
                     ret = LZMA_BUF_ERROR;

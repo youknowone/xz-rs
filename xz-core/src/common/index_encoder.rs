@@ -1,5 +1,6 @@
 use crate::common::index::{lzma_index_block_count, lzma_index_iter_init, lzma_index_iter_next};
 use crate::types::*;
+use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 #[derive(Copy, Clone)]
 #[repr(C)]
@@ -206,16 +207,20 @@ pub unsafe fn lzma_index_encoder(strm: &mut lzma_stream, i: NonNull<lzma_index>)
     (*(*strm).internal).supported_actions[LZMA_FINISH as usize] = true;
     LZMA_OK
 }
+/// `out_pos` advances past the encoded bytes on success and stays where it was
+/// otherwise.
+///
+/// # Safety
+/// `i` must come from the Index functions of this crate.
 pub unsafe fn lzma_index_buffer_encode(
     i: &lzma_index,
-    out: *mut u8,
-    out_pos: *mut size_t,
-    out_size: size_t,
+    out: &mut [MaybeUninit<u8>],
+    out_pos: &mut size_t,
 ) -> lzma_ret {
-    if out.is_null() || out_pos.is_null() || *out_pos > out_size {
+    if *out_pos > out.len() {
         return LZMA_PROG_ERROR;
     }
-    if ((out_size - *out_pos) as lzma_vli) < lzma_index_size(i) {
+    if ((out.len() - *out_pos) as lzma_vli) < lzma_index_size(i) {
         return LZMA_BUF_ERROR;
     }
     let mut coder: lzma_index_coder = lzma_index_coder {
@@ -273,9 +278,9 @@ pub unsafe fn lzma_index_buffer_encode(
         core::ptr::null(),
         core::ptr::null_mut(),
         0,
-        out,
+        out.as_mut_ptr().cast(),
         out_pos,
-        out_size,
+        out.len(),
         LZMA_RUN,
     );
     if ret == LZMA_STREAM_END {

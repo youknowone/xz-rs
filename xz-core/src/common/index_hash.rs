@@ -136,19 +136,18 @@ pub unsafe fn lzma_index_hash_append(
 }
 pub unsafe fn lzma_index_hash_decode(
     index_hash: &mut lzma_index_hash,
-    input: *const u8,
-    in_pos: *mut size_t,
-    in_size: size_t,
+    input: &[u8],
+    in_pos: &mut size_t,
 ) -> lzma_ret {
-    if *in_pos >= in_size {
+    if *in_pos >= input.len() {
         return LZMA_BUF_ERROR;
     }
     let in_start: size_t = *in_pos;
     let mut ret: lzma_ret = LZMA_OK;
-    while *in_pos < in_size {
+    while *in_pos < input.len() {
         match (*index_hash).sequence {
             0 => {
-                let byte = *input.add(*in_pos);
+                let byte = input[*in_pos];
                 *in_pos += 1;
                 if byte != INDEX_INDICATOR {
                     return LZMA_DATA_ERROR;
@@ -160,8 +159,8 @@ pub unsafe fn lzma_index_hash_decode(
                 ret = lzma_vli_decode(
                     &mut (*index_hash).remaining,
                     Some(&mut (*index_hash).pos),
-                    c_slice(input, in_size),
-                    c_mut(in_pos),
+                    input,
+                    in_pos,
                 );
                 if ret != LZMA_STREAM_END {
                     break;
@@ -184,12 +183,7 @@ pub unsafe fn lzma_index_hash_decode(
                 } else {
                     &mut (*index_hash).uncompressed_size
                 };
-                ret = lzma_vli_decode(
-                    size,
-                    Some(&mut (*index_hash).pos),
-                    c_slice(input, in_size),
-                    c_mut(in_pos),
-                );
+                ret = lzma_vli_decode(size, Some(&mut (*index_hash).pos), input, in_pos);
                 if ret != LZMA_STREAM_END {
                     break;
                 }
@@ -235,10 +229,10 @@ pub unsafe fn lzma_index_hash_decode(
             }
             5 => {}
             6 => loop {
-                if *in_pos == in_size {
+                if *in_pos == input.len() {
                     return LZMA_OK;
                 }
-                let val = *input.add(*in_pos);
+                let val = input[*in_pos];
                 *in_pos += 1;
                 if (*index_hash).crc32 >> ((*index_hash).pos * 8) & 0xff != val as u32 {
                     return LZMA_DATA_ERROR;
@@ -252,7 +246,7 @@ pub unsafe fn lzma_index_hash_decode(
         }
         if (*index_hash).pos > 0 {
             (*index_hash).pos -= 1;
-            let byte = *input.add(*in_pos);
+            let byte = input[*in_pos];
             *in_pos += 1;
             if byte != 0 {
                 return LZMA_DATA_ERROR;
@@ -281,14 +275,13 @@ pub unsafe fn lzma_index_hash_decode(
         {
             return LZMA_DATA_ERROR;
         }
-        (*index_hash).crc32 =
-            lzma_crc32(input.add(in_start), *in_pos - in_start, (*index_hash).crc32);
+        (*index_hash).crc32 = crc32(&input[in_start..*in_pos], (*index_hash).crc32);
         (*index_hash).sequence = SEQ_CRC32;
         loop {
-            if *in_pos == in_size {
+            if *in_pos == input.len() {
                 return LZMA_OK;
             }
-            let val = *input.add(*in_pos);
+            let val = input[*in_pos];
             *in_pos += 1;
             if (*index_hash).crc32 >> ((*index_hash).pos * 8) & 0xff != val as u32 {
                 return LZMA_DATA_ERROR;
@@ -302,7 +295,7 @@ pub unsafe fn lzma_index_hash_decode(
     }
     let in_used: size_t = *in_pos - in_start;
     if in_used > 0 {
-        (*index_hash).crc32 = lzma_crc32(input.add(in_start), in_used, (*index_hash).crc32);
+        (*index_hash).crc32 = crc32(&input[in_start..*in_pos], (*index_hash).crc32);
     }
     ret
 }

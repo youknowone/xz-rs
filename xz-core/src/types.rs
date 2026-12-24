@@ -1,3 +1,4 @@
+use core::mem::MaybeUninit;
 pub use std::os::raw::{c_char, c_int, c_long, c_uchar, c_uint, c_ulong, c_ulonglong, c_void};
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 pub type size_t = usize;
@@ -986,6 +987,32 @@ pub(crate) unsafe fn c_slice_mut<'a>(ptr: *mut u8, len: size_t) -> &'a mut [u8] 
         );
         core::slice::from_raw_parts_mut(ptr, len)
     }
+}
+
+/// Appends `bytes` to what has been written of `out`.
+///
+/// Output buffers are `MaybeUninit` because a caller has no reason to initialise
+/// one, and a `&mut [u8]` may not cover bytes that are not.
+///
+/// # Panics
+/// If `bytes` do not fit.
+#[inline]
+pub(crate) fn put_bytes(out: &mut [MaybeUninit<u8>], out_pos: &mut size_t, bytes: &[u8]) {
+    let end = *out_pos + bytes.len();
+    let dest = &mut out[*out_pos..end];
+    // SAFETY: `dest` has the length of `bytes`, and a `&mut` overlaps no `&`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), dest.as_mut_ptr().cast(), bytes.len());
+    }
+    *out_pos = end;
+}
+
+/// Zeroes `out`, for the encoders that take initialised bytes.
+#[inline]
+pub(crate) fn zeroed_bytes(out: &mut [MaybeUninit<u8>]) -> &mut [u8] {
+    out.fill(MaybeUninit::new(0));
+    // SAFETY: every byte has just been initialised.
+    unsafe { core::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), out.len()) }
 }
 
 /// Memory one output buffer of `buf_size` bytes costs, header included.

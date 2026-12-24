@@ -20,11 +20,7 @@ use liblzma_sys::{
 };
 #[cfg(feature = "xz-core")]
 use xz_core::{
-    common::{
-        easy_buffer_encoder::lzma_easy_buffer_encode,
-        stream_buffer_decoder::lzma_stream_buffer_decode,
-        stream_buffer_encoder::lzma_stream_buffer_bound,
-    },
+    common::stream_buffer_encoder::lzma_stream_buffer_bound,
     types::{LZMA_CHECK_CRC64, LZMA_OK},
 };
 #[cfg(feature = "xz-sys")]
@@ -50,6 +46,57 @@ unsafe fn lzma_crc32(buf: *const u8, size: usize, crc: u32) -> u32 {
 #[cfg(feature = "xz-core")]
 unsafe fn lzma_crc64(buf: *const u8, size: usize, crc: u64) -> u64 {
     xz_core::check::crc64_fast::crc64(unsafe { core::slice::from_raw_parts(buf, size) }, crc)
+}
+
+/// xz-core takes the buffers of the single-call functions as slices; the other
+/// two backends take pointers and sizes. These keep one shape for the shared benches
+/// below.
+#[cfg(feature = "xz-core")]
+unsafe fn lzma_easy_buffer_encode(
+    preset: u32,
+    check: xz_core::types::lzma_check,
+    allocator: *const xz_core::types::lzma_allocator,
+    input: *const u8,
+    in_size: usize,
+    out: *mut u8,
+    out_pos: &mut usize,
+    out_size: usize,
+) -> xz_core::types::lzma_ret {
+    unsafe {
+        xz_core::common::easy_buffer_encoder::lzma_easy_buffer_encode(
+            preset,
+            check,
+            allocator,
+            core::slice::from_raw_parts(input, in_size),
+            core::slice::from_raw_parts_mut(out.cast(), out_size),
+            out_pos,
+        )
+    }
+}
+
+#[cfg(feature = "xz-core")]
+unsafe fn lzma_stream_buffer_decode(
+    memlimit: &mut u64,
+    flags: u32,
+    allocator: *const xz_core::types::lzma_allocator,
+    input: *const u8,
+    in_pos: &mut usize,
+    in_size: usize,
+    out: *mut u8,
+    out_pos: &mut usize,
+    out_size: usize,
+) -> xz_core::types::lzma_ret {
+    unsafe {
+        xz_core::common::stream_buffer_decoder::lzma_stream_buffer_decode(
+            memlimit,
+            flags,
+            allocator,
+            core::slice::from_raw_parts(input, in_size),
+            in_pos,
+            core::slice::from_raw_parts_mut(out.cast(), out_size),
+            out_pos,
+        )
+    }
 }
 
 fn make_payload(size: usize) -> Vec<u8> {
