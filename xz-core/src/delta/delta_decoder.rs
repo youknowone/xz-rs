@@ -46,7 +46,7 @@ unsafe fn delta_decode(
 pub(crate) unsafe fn lzma_delta_decoder_init(
     next: *mut lzma_next_coder,
     allocator: *const lzma_allocator,
-    filters: *const lzma_filter_info,
+    filters: &[lzma_filter_info],
 ) -> lzma_ret {
     lzma_delta_coder_init::<lzma_delta_decoder>(next, allocator, filters)
 }

@@ -1,6 +1,6 @@
 use crate::types::*;
 pub unsafe fn lzma_raw_buffer_encode(
-    filters: *const lzma_filter,
+    filters: &[lzma_filter],
     allocator: *const lzma_allocator,
     input: *const u8,
     in_size: size_t,

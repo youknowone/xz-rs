@@ -124,20 +124,21 @@ unsafe fn stream_decode(
             }
             SEQ_BLOCK_INIT => {
                 (*coder.block_options).version = 1;
-                let mut filters = MaybeUninit::<[lzma_filter; 5]>::uninit();
-                let filters_ptr = filters.as_mut_ptr() as *mut lzma_filter;
-                (*coder.block_options).filters = filters_ptr;
+                let mut filters = MaybeUninit::<[lzma_filter; FILTER_ARRAY_SIZE]>::uninit();
+                (*coder.block_options).filters = filters.as_mut_ptr().cast();
                 let ret: lzma_ret =
                     lzma_block_header_decode(&mut *coder.block_options, allocator, &coder.buffer);
+                // Whatever it answers, it has written the whole array.
+                let filters = filters.assume_init_mut();
                 if ret != LZMA_OK {
-                    lzma_filters_free(filters_ptr, allocator);
+                    lzma_filters_free(filters, allocator);
                     (*coder.block_options).filters = core::ptr::null_mut();
                     return ret;
                 }
 
                 (*coder.block_options).ignore_check = coder.ignore_check as lzma_bool;
 
-                let memusage: u64 = lzma_raw_decoder_memusage(filters_ptr) as u64;
+                let memusage: u64 = lzma_raw_decoder_memusage(filters) as u64;
                 let ret = if memusage == UINT64_MAX {
                     LZMA_OPTIONS_ERROR
                 } else {
@@ -145,6 +146,7 @@ unsafe fn stream_decode(
                     if memusage > coder.memlimit {
                         LZMA_MEMLIMIT_ERROR
                     } else {
+                        (*coder.block_options).filters = filters.as_mut_ptr();
                         lzma_block_decoder_init(
                             ::core::ptr::addr_of_mut!(coder.block_decoder),
                             allocator,
@@ -153,7 +155,7 @@ unsafe fn stream_decode(
                     }
                 };
 
-                lzma_filters_free(filters_ptr, allocator);
+                lzma_filters_free(filters, allocator);
                 (*coder.block_options).filters = core::ptr::null_mut();
                 if ret != LZMA_OK {
                     return ret;

@@ -219,7 +219,7 @@ pub(crate) unsafe fn lzma_block_decoder_init(
     lzma_raw_decoder_init(
         ::core::ptr::addr_of_mut!((*coder).next),
         allocator,
-        block.filters,
+        c_filters(block.filters),
     )
 }
 impl NextCoder for lzma_block_coder {

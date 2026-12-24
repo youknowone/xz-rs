@@ -319,11 +319,7 @@ impl Stream {
     pub fn new_stream_encoder(filters: &Filters, check: Check) -> Result<Stream, Error> {
         let mut init = unsafe { Stream::zeroed() };
         cvt(unsafe {
-            sys::lzma_stream_encoder(
-                &mut init.raw,
-                filters.inner.as_ptr(),
-                check as sys::lzma_check,
-            )
+            sys::lzma_stream_encoder(&mut init.raw, &filters.inner, check as sys::lzma_check)
         })?;
         Ok(init)
     }
@@ -332,7 +328,7 @@ impl Stream {
     #[inline]
     pub fn new_raw_encoder(filters: &Filters) -> Result<Stream, Error> {
         let mut init = unsafe { Self::zeroed() };
-        cvt(unsafe { sys::lzma_raw_encoder(&mut init.raw, filters.inner.as_ptr()) })?;
+        cvt(unsafe { sys::lzma_raw_encoder(&mut init.raw, &filters.inner) })?;
         Ok(init)
     }
 }
@@ -382,7 +378,7 @@ impl Stream {
     #[inline]
     pub fn new_raw_decoder(filters: &Filters) -> Result<Stream, Error> {
         let mut init = unsafe { Self::zeroed() };
-        cvt(unsafe { sys::lzma_raw_decoder(&mut init.raw, filters.inner.as_ptr()) })?;
+        cvt(unsafe { sys::lzma_raw_decoder(&mut init.raw, &filters.inner) })?;
         Ok(init)
     }
 }
@@ -1140,7 +1136,7 @@ impl Filters {
     #[cfg(feature = "parallel")]
     #[inline]
     pub fn mt_block_size(&self) -> u64 {
-        unsafe { sys::lzma_mt_block_size(self.inner.as_ptr()) }
+        unsafe { sys::lzma_mt_block_size(&self.inner) }
     }
 }
 

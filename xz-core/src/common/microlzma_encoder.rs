@@ -91,29 +91,22 @@ unsafe fn microlzma_encoder_init(
     if lzma_lzma_lclppb_encode(options, ::core::ptr::addr_of_mut!((*coder).props)) {
         return LZMA_OPTIONS_ERROR;
     }
-    let filters: [lzma_filter_info; 2] = [
-        lzma_filter_info_s {
-            id: LZMA_FILTER_LZMA1,
-            init: Some(
-                lzma_lzma_encoder_init
-                    as unsafe fn(
-                        *mut lzma_next_coder,
-                        *const lzma_allocator,
-                        *const lzma_filter_info,
-                    ) -> lzma_ret,
-            ),
-            options: options as *const lzma_options_lzma as *mut c_void,
-        },
-        lzma_filter_info_s {
-            id: 0,
-            init: None,
-            options: core::ptr::null_mut(),
-        },
-    ];
+    let filters: [lzma_filter_info; 1] = [lzma_filter_info_s {
+        id: LZMA_FILTER_LZMA1,
+        init: Some(
+            lzma_lzma_encoder_init
+                as unsafe fn(
+                    *mut lzma_next_coder,
+                    *const lzma_allocator,
+                    &[lzma_filter_info],
+                ) -> lzma_ret,
+        ),
+        options: options as *const lzma_options_lzma as *mut c_void,
+    }];
     lzma_next_filter_init(
         ::core::ptr::addr_of_mut!((*coder).lzma),
         allocator,
-        ::core::ptr::addr_of!(filters) as *const lzma_filter_info,
+        &filters,
     )
 }
 impl NextCoder for lzma_microlzma_coder {

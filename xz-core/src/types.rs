@@ -392,7 +392,7 @@ pub struct lzma_options_delta {
 #[derive(Copy, Clone)]
 #[repr(C)]
 pub struct lzma_options_easy {
-    pub filters: [lzma_filter; 5],
+    pub filters: [lzma_filter; FILTER_ARRAY_SIZE],
     pub opt_lzma: lzma_options_lzma,
 }
 #[derive(Copy, Clone)]
@@ -918,6 +918,35 @@ pub(crate) unsafe fn c_mut<'a, T>(ptr: *mut T) -> &'a mut T {
     }
 }
 
+/// The entries of C's filter arrays: `LZMA_FILTERS_MAX` filters and the
+/// `LZMA_VLI_UNKNOWN` that ends the chain.
+pub const FILTER_ARRAY_SIZE: usize = LZMA_FILTERS_MAX as usize + 1;
+
+/// A filter array that holds no filter.
+pub(crate) const NO_FILTERS: [lzma_filter; FILTER_ARRAY_SIZE] = [lzma_filter {
+    id: LZMA_VLI_UNKNOWN,
+    options: core::ptr::null_mut(),
+}; FILTER_ARRAY_SIZE];
+
+/// Borrows the chain that `lzma_block::filters` or `lzma_mt::filters` points at,
+/// without the `LZMA_VLI_UNKNOWN` that ends it. NULL is an empty chain, which C
+/// answers the same way where it reads these fields. A chain that has not ended
+/// after `LZMA_FILTERS_MAX` filters is invalid whatever follows, so one filter
+/// more is read, to show that, and no further.
+///
+/// # Safety
+/// `filters` must be NULL or valid for reads up to the end of the chain.
+pub(crate) unsafe fn c_filters<'a>(filters: *const lzma_filter) -> &'a [lzma_filter] {
+    if filters.is_null() {
+        return &[];
+    }
+    let mut len = 0;
+    while len < FILTER_ARRAY_SIZE && (*filters.add(len)).id != LZMA_VLI_UNKNOWN {
+        len += 1;
+    }
+    core::slice::from_raw_parts(filters, len)
+}
+
 /// Borrow a C buffer as a slice.
 ///
 /// The transpiled coder interface passes a pointer and a size, and allows the
@@ -1093,7 +1122,8 @@ pub use crate::common::common::{
 };
 pub use crate::common::easy_preset::lzma_easy_preset;
 pub use crate::common::filter_common::{
-    lzma_filters_copy, lzma_filters_free, lzma_raw_coder_init, lzma_raw_coder_memusage,
+    lzma_filter_chain, lzma_filters_copy, lzma_filters_free, lzma_raw_coder_init,
+    lzma_raw_coder_memusage,
 };
 pub use crate::common::filter_decoder::{lzma_raw_decoder_init, lzma_raw_decoder_memusage};
 pub use crate::common::filter_encoder::{lzma_raw_encoder_init, lzma_raw_encoder_memusage};

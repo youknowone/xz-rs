@@ -71,17 +71,24 @@ pub unsafe fn lzma_bufcpy(
     *out_pos += copy_size;
     copy_size
 }
+/// Initialises `next` for the first of `filters`, whose init function does the
+/// same with the rest for the coder it feeds. C ends the array with an entry
+/// that has no init function; here the slice ends.
 pub unsafe fn lzma_next_filter_init(
     next: *mut lzma_next_coder,
     allocator: *const lzma_allocator,
-    filters: *const lzma_filter_info,
+    filters: &[lzma_filter_info],
 ) -> lzma_ret {
-    if core::mem::transmute::<lzma_init_function, uintptr_t>((*filters).init) != (*next).init {
+    let (id, init) = match filters.first() {
+        Some(filter) => (filter.id, filter.init),
+        None => (LZMA_VLI_UNKNOWN, None),
+    };
+    if core::mem::transmute::<lzma_init_function, uintptr_t>(init) != (*next).init {
         lzma_next_end(next, allocator);
     }
-    (*next).init = core::mem::transmute::<lzma_init_function, uintptr_t>((*filters).init);
-    (*next).id = (*filters).id;
-    if let Some(init) = (*filters).init {
+    (*next).init = core::mem::transmute::<lzma_init_function, uintptr_t>(init);
+    (*next).id = id;
+    if let Some(init) = init {
         init(next, allocator, filters)
     } else {
         LZMA_OK
@@ -90,15 +97,16 @@ pub unsafe fn lzma_next_filter_init(
 pub unsafe fn lzma_next_filter_update(
     next: *mut lzma_next_coder,
     allocator: *const lzma_allocator,
-    reversed_filters: *const lzma_filter,
+    reversed_filters: &[lzma_filter],
 ) -> lzma_ret {
-    if (*reversed_filters).id != (*next).id {
+    let id = reversed_filters.first().map_or(LZMA_VLI_UNKNOWN, |f| f.id);
+    if id != (*next).id {
         return LZMA_PROG_ERROR;
     }
-    if (*reversed_filters).id == LZMA_VLI_UNKNOWN {
+    if id == LZMA_VLI_UNKNOWN {
         return LZMA_OK;
     }
-    (*next).update(allocator, core::ptr::null(), reversed_filters)
+    (*next).update(allocator, &[], reversed_filters)
 }
 pub unsafe fn lzma_next_end(next: *mut lzma_next_coder, allocator: *const lzma_allocator) {
     if (*next).init == 0 {

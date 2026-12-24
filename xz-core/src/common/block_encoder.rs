@@ -103,8 +103,8 @@ unsafe fn block_encoder_end(coder: &mut lzma_block_coder, allocator: *const lzma
 unsafe fn block_encoder_update(
     coder: &mut lzma_block_coder,
     allocator: *const lzma_allocator,
-    _filters: *const lzma_filter,
-    reversed_filters: *const lzma_filter,
+    _filters: &[lzma_filter],
+    reversed_filters: &[lzma_filter],
 ) -> lzma_ret {
     if coder.sequence != SEQ_CODE {
         return LZMA_PROG_ERROR;
@@ -178,7 +178,7 @@ pub(crate) unsafe fn lzma_block_encoder_init(
     lzma_raw_encoder_init(
         ::core::ptr::addr_of_mut!((*coder).next),
         allocator,
-        block.filters,
+        c_filters(block.filters),
     )
 }
 impl NextCoder for lzma_block_coder {
@@ -206,8 +206,8 @@ impl NextCoder for lzma_block_coder {
     unsafe fn update(
         &mut self,
         allocator: *const lzma_allocator,
-        filters: *const lzma_filter,
-        reversed_filters: *const lzma_filter,
+        filters: &[lzma_filter],
+        reversed_filters: &[lzma_filter],
     ) -> lzma_ret {
         block_encoder_update(self, allocator, filters, reversed_filters)
     }

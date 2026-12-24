@@ -101,6 +101,40 @@ pub(crate) mod sys {
 pub(crate) mod sys {
     pub(crate) use xz_sys::*;
 
+    /// The crate calls these with a slice. This backend takes a pointer to an
+    /// array that `LZMA_VLI_UNKNOWN` ends, as `Filters` keeps it.
+    pub(crate) unsafe fn lzma_stream_encoder(
+        strm: &mut lzma_stream,
+        filters: &[lzma_filter],
+        check: lzma_check,
+    ) -> lzma_ret {
+        unsafe { xz_sys::lzma_stream_encoder(strm, terminated(filters), check) }
+    }
+
+    pub(crate) unsafe fn lzma_raw_encoder(
+        strm: &mut lzma_stream,
+        filters: &[lzma_filter],
+    ) -> lzma_ret {
+        unsafe { xz_sys::lzma_raw_encoder(strm, terminated(filters)) }
+    }
+
+    pub(crate) unsafe fn lzma_raw_decoder(
+        strm: &mut lzma_stream,
+        filters: &[lzma_filter],
+    ) -> lzma_ret {
+        unsafe { xz_sys::lzma_raw_decoder(strm, terminated(filters)) }
+    }
+
+    #[cfg(feature = "parallel")]
+    pub(crate) unsafe fn lzma_mt_block_size(filters: &[lzma_filter]) -> u64 {
+        unsafe { xz_sys::lzma_mt_block_size(terminated(filters)) }
+    }
+
+    fn terminated(filters: &[lzma_filter]) -> *const lzma_filter {
+        assert!(filters.last().is_some_and(|f| f.id == LZMA_VLI_UNKNOWN));
+        filters.as_ptr()
+    }
+
     /// The crate calls this with a reference and a slice. This backend takes a
     /// pointer and a length, so the adapter takes them from the slice.
     pub(crate) unsafe fn lzma_properties_decode(
@@ -174,6 +208,40 @@ pub(crate) mod sys {
 #[cfg(feature = "liblzma-sys")]
 pub(crate) mod sys {
     pub(crate) use liblzma_sys::*;
+
+    /// The crate calls these with a slice. This backend takes a pointer to an
+    /// array that `LZMA_VLI_UNKNOWN` ends, as `Filters` keeps it.
+    pub(crate) unsafe fn lzma_stream_encoder(
+        strm: &mut lzma_stream,
+        filters: &[lzma_filter],
+        check: lzma_check,
+    ) -> lzma_ret {
+        unsafe { liblzma_sys::lzma_stream_encoder(strm, terminated(filters), check) }
+    }
+
+    pub(crate) unsafe fn lzma_raw_encoder(
+        strm: &mut lzma_stream,
+        filters: &[lzma_filter],
+    ) -> lzma_ret {
+        unsafe { liblzma_sys::lzma_raw_encoder(strm, terminated(filters)) }
+    }
+
+    pub(crate) unsafe fn lzma_raw_decoder(
+        strm: &mut lzma_stream,
+        filters: &[lzma_filter],
+    ) -> lzma_ret {
+        unsafe { liblzma_sys::lzma_raw_decoder(strm, terminated(filters)) }
+    }
+
+    #[cfg(feature = "parallel")]
+    pub(crate) unsafe fn lzma_mt_block_size(filters: &[lzma_filter]) -> u64 {
+        unsafe { liblzma_sys::lzma_mt_block_size(terminated(filters)) }
+    }
+
+    fn terminated(filters: &[lzma_filter]) -> *const lzma_filter {
+        assert!(filters.last().is_some_and(|f| f.id == LZMA_VLI_UNKNOWN));
+        filters.as_ptr()
+    }
 
     /// The crate calls this with a reference and a slice. This backend takes a
     /// pointer and a length, so the adapter takes them from the slice.

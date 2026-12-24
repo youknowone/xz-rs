@@ -9,7 +9,7 @@ pub struct lzma_stream_coder {
     pub block_encoder: lzma_next_coder,
     /// Its own allocation: the Block coder writes to it while this coder runs.
     pub block_options: *mut lzma_block,
-    pub filters: [lzma_filter; 5],
+    pub filters: [lzma_filter; FILTER_ARRAY_SIZE],
     pub index_encoder: lzma_next_coder,
     pub index: *mut lzma_index,
     pub buffer_pos: size_t,
@@ -106,8 +106,7 @@ unsafe fn stream_encode(
                     }
                     coder.sequence = SEQ_INDEX_ENCODE;
                 } else {
-                    (*coder.block_options).filters =
-                        ::core::ptr::addr_of_mut!(coder.filters) as *mut lzma_filter;
+                    (*coder.block_options).filters = coder.filters.as_mut_ptr();
                     if !coder.block_encoder_is_initialized {
                         let ret__0: lzma_ret = block_encoder_init(coder, allocator);
                         if ret__0 != LZMA_OK {
@@ -192,20 +191,17 @@ unsafe fn stream_encoder_end(coder: &mut lzma_stream_coder, allocator: *const lz
     if let Some(index) = NonNull::new(coder.index) {
         lzma_index_end(index, allocator);
     }
-    lzma_filters_free(
-        ::core::ptr::addr_of_mut!(coder.filters) as *mut lzma_filter,
-        allocator,
-    );
+    lzma_filters_free(&mut coder.filters, allocator);
     crate::alloc::internal_free(coder.block_options, allocator);
 }
 #[inline(always)]
 unsafe fn stream_encoder_update_before_block(
     coder: *mut lzma_stream_coder,
     allocator: *const lzma_allocator,
-    temp_ptr: *mut lzma_filter,
+    temp: &mut [lzma_filter; FILTER_ARRAY_SIZE],
 ) -> lzma_ret {
     (*coder).block_encoder_is_initialized = false;
-    (*(*coder).block_options).filters = temp_ptr;
+    (*(*coder).block_options).filters = temp.as_mut_ptr();
     let ret = block_encoder_init(coder, allocator);
     (*(*coder).block_options).filters = core::ptr::null_mut();
     if ret != LZMA_OK {
@@ -219,8 +215,8 @@ unsafe fn stream_encoder_update_before_block(
 unsafe fn stream_encoder_update_mid_block(
     coder: *mut lzma_stream_coder,
     allocator: *const lzma_allocator,
-    filters: *const lzma_filter,
-    reversed_filters: *const lzma_filter,
+    filters: &[lzma_filter],
+    reversed_filters: &[lzma_filter],
 ) -> lzma_ret {
     (*coder)
         .block_encoder
@@ -230,39 +226,34 @@ unsafe fn stream_encoder_update_mid_block(
 unsafe fn stream_encoder_update(
     coder: &mut lzma_stream_coder,
     allocator: *const lzma_allocator,
-    filters: *const lzma_filter,
-    reversed_filters: *const lzma_filter,
+    filters: &[lzma_filter],
+    reversed_filters: &[lzma_filter],
 ) -> lzma_ret {
-    let mut temp: [lzma_filter; 5] = [lzma_filter {
-        id: 0,
-        options: core::ptr::null_mut(),
-    }; 5];
-    let temp_ptr = ::core::ptr::addr_of_mut!(temp) as *mut lzma_filter;
-    let filters_ptr = ::core::ptr::addr_of_mut!(coder.filters) as *mut lzma_filter;
-    let ret_: lzma_ret = lzma_filters_copy(filters, temp_ptr, allocator);
+    let mut temp = NO_FILTERS;
+    let ret_: lzma_ret = lzma_filters_copy(filters, &mut temp, allocator);
     if ret_ != LZMA_OK {
         return ret_;
     }
     let ret = if coder.sequence <= SEQ_BLOCK_INIT {
-        stream_encoder_update_before_block(coder, allocator, temp_ptr)
+        stream_encoder_update_before_block(coder, allocator, &mut temp)
     } else if coder.sequence <= SEQ_BLOCK_ENCODE {
         stream_encoder_update_mid_block(coder, allocator, filters, reversed_filters)
     } else {
         LZMA_PROG_ERROR
     };
     if ret != LZMA_OK {
-        lzma_filters_free(temp_ptr, allocator);
+        lzma_filters_free(&mut temp, allocator);
         return ret;
     }
 
-    lzma_filters_free(filters_ptr, allocator);
+    lzma_filters_free(&mut coder.filters, allocator);
     coder.filters = temp;
     LZMA_OK
 }
 unsafe fn stream_encoder_init(
     next: *mut lzma_next_coder,
     allocator: *const lzma_allocator,
-    filters: *const lzma_filter,
+    filters: &[lzma_filter],
     check: lzma_check,
 ) -> lzma_ret {
     if core::mem::transmute::<
@@ -270,7 +261,7 @@ unsafe fn stream_encoder_init(
             unsafe fn(
                 *mut lzma_next_coder,
                 *const lzma_allocator,
-                *const lzma_filter,
+                &[lzma_filter],
                 lzma_check,
             ) -> lzma_ret,
         >,
@@ -280,7 +271,7 @@ unsafe fn stream_encoder_init(
             as unsafe fn(
                 *mut lzma_next_coder,
                 *const lzma_allocator,
-                *const lzma_filter,
+                &[lzma_filter],
                 lzma_check,
             ) -> lzma_ret,
     )) != (*next).init
@@ -292,7 +283,7 @@ unsafe fn stream_encoder_init(
             unsafe fn(
                 *mut lzma_next_coder,
                 *const lzma_allocator,
-                *const lzma_filter,
+                &[lzma_filter],
                 lzma_check,
             ) -> lzma_ret,
         >,
@@ -302,13 +293,10 @@ unsafe fn stream_encoder_init(
             as unsafe fn(
                 *mut lzma_next_coder,
                 *const lzma_allocator,
-                *const lzma_filter,
+                &[lzma_filter],
                 lzma_check,
             ) -> lzma_ret,
     ));
-    if filters.is_null() {
-        return LZMA_PROG_ERROR;
-    }
     let mut coder: *mut lzma_stream_coder = (*next).coder_as::<lzma_stream_coder>();
     if coder.is_null() {
         coder = crate::common::common::lzma_alloc_object::<lzma_stream_coder>(allocator);
@@ -316,7 +304,7 @@ unsafe fn stream_encoder_init(
             return LZMA_MEM_ERROR;
         }
         (*next).set_coder(coder);
-        (*coder).filters[0].id = LZMA_VLI_UNKNOWN;
+        (*coder).filters = NO_FILTERS;
         (*coder).block_encoder = LZMA_NEXT_CODER_INIT;
         (*coder).index_encoder = LZMA_NEXT_CODER_INIT;
         (*coder).index = core::ptr::null_mut();
@@ -349,7 +337,7 @@ unsafe fn stream_encoder_init(
     }
     (*coder).buffer_pos = 0;
     (*coder).buffer_size = LZMA_STREAM_HEADER_SIZE as size_t;
-    stream_encoder_update(&mut *coder, allocator, filters, core::ptr::null())
+    stream_encoder_update(&mut *coder, allocator, filters, &[])
 }
 impl NextCoder for lzma_stream_coder {
     unsafe fn code(
@@ -376,15 +364,15 @@ impl NextCoder for lzma_stream_coder {
     unsafe fn update(
         &mut self,
         allocator: *const lzma_allocator,
-        filters: *const lzma_filter,
-        reversed_filters: *const lzma_filter,
+        filters: &[lzma_filter],
+        reversed_filters: &[lzma_filter],
     ) -> lzma_ret {
         stream_encoder_update(self, allocator, filters, reversed_filters)
     }
 }
 pub unsafe fn lzma_stream_encoder(
     strm: &mut lzma_stream,
-    filters: *const lzma_filter,
+    filters: &[lzma_filter],
     check: lzma_check,
 ) -> lzma_ret {
     let ret_: lzma_ret = lzma_strm_init(strm);

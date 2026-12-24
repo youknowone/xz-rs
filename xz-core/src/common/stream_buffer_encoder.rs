@@ -16,7 +16,7 @@ pub fn lzma_stream_buffer_bound(uncompressed_size: size_t) -> size_t {
     block_bound + HEADERS_BOUND as size_t
 }
 pub unsafe fn lzma_stream_buffer_encode(
-    filters: *mut lzma_filter,
+    filters: &[lzma_filter],
     check: lzma_check,
     allocator: *const lzma_allocator,
     input: *const u8,
@@ -25,8 +25,7 @@ pub unsafe fn lzma_stream_buffer_encode(
     out_pos_ptr: *mut size_t,
     mut out_size: size_t,
 ) -> lzma_ret {
-    if filters.is_null()
-        || check as c_uint > LZMA_CHECK_ID_MAX as c_uint
+    if check as c_uint > LZMA_CHECK_ID_MAX as c_uint
         || input.is_null() && in_size != 0
         || out.is_null()
         || out_pos_ptr.is_null()
@@ -68,13 +67,19 @@ pub unsafe fn lzma_stream_buffer_encode(
         return LZMA_PROG_ERROR;
     }
     out_pos += LZMA_STREAM_HEADER_SIZE as size_t;
+    // lzma_block points at an array that LZMA_VLI_UNKNOWN ends. One filter more
+    // than a chain may have still fits, so that the Block encoder rejects it.
+    let filters = lzma_filter_chain(filters);
+    let mut block_filters = [NO_FILTERS[0]; FILTER_ARRAY_SIZE + 1];
+    let count = core::cmp::min(filters.len(), FILTER_ARRAY_SIZE);
+    block_filters[..count].copy_from_slice(&filters[..count]);
     let mut block: lzma_block = lzma_block {
         version: 0,
         header_size: 0,
         check: check,
         compressed_size: 0,
         uncompressed_size: 0,
-        filters: filters,
+        filters: block_filters.as_mut_ptr(),
         raw_check: [0; 64],
         reserved_ptr1: core::ptr::null_mut(),
         reserved_ptr2: core::ptr::null_mut(),

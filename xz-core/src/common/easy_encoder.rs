@@ -13,9 +13,5 @@ pub unsafe fn lzma_easy_encoder(
     if lzma_easy_preset(&mut opt_easy, preset) {
         return LZMA_OPTIONS_ERROR;
     }
-    lzma_stream_encoder(
-        strm,
-        ::core::ptr::addr_of_mut!(opt_easy.filters) as *mut lzma_filter,
-        check,
-    )
+    lzma_stream_encoder(strm, &opt_easy.filters, check)
 }

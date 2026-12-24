@@ -17,7 +17,7 @@ pub unsafe fn lzma_easy_buffer_encode(
         return LZMA_OPTIONS_ERROR;
     }
     lzma_stream_buffer_encode(
-        ::core::ptr::addr_of_mut!(opt_easy.filters) as *mut lzma_filter,
+        &opt_easy.filters,
         check,
         allocator,
         input,

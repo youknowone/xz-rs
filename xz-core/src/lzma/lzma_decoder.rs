@@ -3094,7 +3094,7 @@ unsafe fn lzma_decoder_init(
 pub(crate) unsafe fn lzma_lzma_decoder_init(
     next: *mut lzma_next_coder,
     allocator: *const lzma_allocator,
-    filters: *const lzma_filter_info,
+    filters: &[lzma_filter_info],
 ) -> lzma_ret {
     lzma_lz_decoder_init(
         next,

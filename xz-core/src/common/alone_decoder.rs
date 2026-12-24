@@ -98,30 +98,20 @@ unsafe fn alone_decode(
             if coder.memusage > coder.memlimit {
                 return LZMA_MEMLIMIT_ERROR;
             }
-            let mut filters: [lzma_filter_info; 2] = [
-                lzma_filter_info_s {
-                    id: LZMA_FILTER_LZMA1EXT,
-                    init: Some(
-                        lzma_lzma_decoder_init
-                            as unsafe fn(
-                                *mut lzma_next_coder,
-                                *const lzma_allocator,
-                                *const lzma_filter_info,
-                            ) -> lzma_ret,
-                    ),
-                    options: ::core::ptr::addr_of_mut!(coder.options) as *mut c_void,
-                },
-                lzma_filter_info_s {
-                    id: 0,
-                    init: None,
-                    options: core::ptr::null_mut(),
-                },
-            ];
-            let ret_: lzma_ret = lzma_next_filter_init(
-                ::core::ptr::addr_of_mut!(coder.next),
-                allocator,
-                ::core::ptr::addr_of_mut!(filters) as *mut lzma_filter_info,
-            );
+            let filters: [lzma_filter_info; 1] = [lzma_filter_info_s {
+                id: LZMA_FILTER_LZMA1EXT,
+                init: Some(
+                    lzma_lzma_decoder_init
+                        as unsafe fn(
+                            *mut lzma_next_coder,
+                            *const lzma_allocator,
+                            &[lzma_filter_info],
+                        ) -> lzma_ret,
+                ),
+                options: ::core::ptr::addr_of_mut!(coder.options) as *mut c_void,
+            }];
+            let ret_: lzma_ret =
+                lzma_next_filter_init(::core::ptr::addr_of_mut!(coder.next), allocator, &filters);
             if ret_ != LZMA_OK {
                 return ret_;
             }

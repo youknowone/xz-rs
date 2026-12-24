@@ -155,7 +155,7 @@ impl lzma_lz_encoder {
 
     /// Only LZMA2 can update its options; C stores `NULL` for the others and
     /// the caller answers `LZMA_PROG_ERROR`, which is what the other arms do.
-    pub unsafe fn options_update(&mut self, filter: *const lzma_filter) -> lzma_ret {
+    pub unsafe fn options_update(&mut self, filter: &lzma_filter) -> lzma_ret {
         match *self {
             Self::Lzma2(coder) => {
                 crate::lzma::lzma2_encoder::lzma2_encoder_options_update(&mut *coder, filter)
@@ -435,17 +435,17 @@ unsafe fn lz_encoder_end(coder: &mut lzma_coder, allocator: *const lzma_allocato
 unsafe fn lz_encoder_update(
     coder: &mut lzma_coder,
     allocator: *const lzma_allocator,
-    _filters_null: *const lzma_filter,
-    reversed_filters: *const lzma_filter,
+    _filters_null: &[lzma_filter],
+    reversed_filters: &[lzma_filter],
 ) -> lzma_ret {
-    let ret_: lzma_ret = coder.lz.options_update(reversed_filters);
+    let ret_: lzma_ret = coder.lz.options_update(&reversed_filters[0]);
     if ret_ != LZMA_OK {
         return ret_;
     }
     lzma_next_filter_update(
         ::core::ptr::addr_of_mut!(coder.next),
         allocator,
-        reversed_filters.offset(1),
+        &reversed_filters[1..],
     )
 }
 unsafe fn lz_encoder_set_out_limit(
@@ -463,7 +463,7 @@ unsafe fn lz_encoder_set_out_limit(
 pub unsafe fn lzma_lz_encoder_init(
     next: *mut lzma_next_coder,
     allocator: *const lzma_allocator,
-    filters: *const lzma_filter_info,
+    filters: &[lzma_filter_info],
     lz_init: unsafe fn(
         *mut lzma_lz_encoder,
         *const lzma_allocator,
@@ -502,8 +502,8 @@ pub unsafe fn lzma_lz_encoder_init(
     let ret_: lzma_ret = lz_init(
         ::core::ptr::addr_of_mut!((*coder).lz),
         allocator,
-        (*filters).id,
-        (*filters).options,
+        filters[0].id,
+        filters[0].options,
         ::core::ptr::addr_of_mut!(lz_options),
     );
     if ret_ != LZMA_OK {
@@ -529,7 +529,7 @@ pub unsafe fn lzma_lz_encoder_init(
     lzma_next_filter_init(
         ::core::ptr::addr_of_mut!((*coder).next),
         allocator,
-        filters.offset(1),
+        &filters[1..],
     )
 }
 impl NextCoder for lzma_coder {
@@ -557,8 +557,8 @@ impl NextCoder for lzma_coder {
     unsafe fn update(
         &mut self,
         allocator: *const lzma_allocator,
-        filters: *const lzma_filter,
-        reversed_filters: *const lzma_filter,
+        filters: &[lzma_filter],
+        reversed_filters: &[lzma_filter],
     ) -> lzma_ret {
         lz_encoder_update(self, allocator, filters, reversed_filters)
     }

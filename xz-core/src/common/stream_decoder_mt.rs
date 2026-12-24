@@ -23,7 +23,7 @@ struct lzma_stream_coder {
     pub block_decoder: lzma_next_coder,
     /// Its own allocation: the Block coder writes to it while this coder runs.
     pub block_options: *mut lzma_block,
-    pub filters: [lzma_filter; 5],
+    pub filters: [lzma_filter; FILTER_ARRAY_SIZE],
     pub stream_flags: lzma_stream_flags,
     pub index_hash: *mut lzma_index_hash,
     pub timeout: u32,
@@ -805,10 +805,7 @@ unsafe fn stream_decode_mt_thread_init(
         allocator,
         NonNull::new_unchecked(::core::ptr::addr_of_mut!((*(*coder).thr).block_options)),
     );
-    lzma_filters_free(
-        ::core::ptr::addr_of_mut!((*coder).filters) as *mut lzma_filter,
-        allocator,
-    );
+    lzma_filters_free(&mut (*coder).filters, allocator);
     (*(*coder).thr).block_options.filters = core::ptr::null_mut();
     if ret != LZMA_OK {
         (*coder).pending_error = ret;
@@ -966,10 +963,7 @@ unsafe fn stream_decode_mt(
                     allocator,
                     NonNull::new_unchecked(coder.block_options),
                 );
-                lzma_filters_free(
-                    ::core::ptr::addr_of_mut!(coder.filters) as *mut lzma_filter,
-                    allocator,
-                );
+                lzma_filters_free(&mut coder.filters, allocator);
                 (*coder.block_options).filters = core::ptr::null_mut();
                 if ret_3 != LZMA_OK {
                     return ret_3;
@@ -1098,10 +1092,7 @@ unsafe fn stream_decode_mt(
                     coder.sequence = SEQ_ERROR;
                     block_state = STREAM_MT_RESTART_LOOP;
                 } else {
-                    coder.mem_next_filters = lzma_raw_decoder_memusage(::core::ptr::addr_of_mut!(
-                        coder.filters
-                    )
-                        as *mut lzma_filter);
+                    coder.mem_next_filters = lzma_raw_decoder_memusage(&coder.filters);
                     if coder.mem_next_filters == UINT64_MAX {
                         coder.pending_error = LZMA_OPTIONS_ERROR;
                         coder.sequence = SEQ_ERROR;
@@ -1322,10 +1313,7 @@ unsafe fn stream_decoder_mt_end(coder: &mut lzma_stream_coder, allocator: *const
     threads_end(coder, allocator);
     lzma_outq_end(::core::ptr::addr_of_mut!(coder.outq), allocator);
     lzma_next_end(::core::ptr::addr_of_mut!(coder.block_decoder), allocator);
-    lzma_filters_free(
-        ::core::ptr::addr_of_mut!(coder.filters) as *mut lzma_filter,
-        allocator,
-    );
+    lzma_filters_free(&mut coder.filters, allocator);
     if let Some(index_hash) = NonNull::new(coder.index_hash) {
         lzma_index_hash_end(index_hash, allocator);
     }
@@ -1478,7 +1466,7 @@ unsafe fn stream_decoder_mt_init(
         if coder.is_null() {
             return LZMA_MEM_ERROR;
         }
-        (*coder).filters[0].id = LZMA_VLI_UNKNOWN;
+        (*coder).filters = NO_FILTERS;
         core::ptr::write_bytes(
             ::core::ptr::addr_of_mut!((*coder).outq) as *mut u8,
             0 as u8,
@@ -1494,10 +1482,7 @@ unsafe fn stream_decoder_mt_init(
         // count, so it must not be read uninitialized on the first init.
         (*coder).threads_max = 0;
     }
-    lzma_filters_free(
-        ::core::ptr::addr_of_mut!((*coder).filters) as *mut lzma_filter,
-        allocator,
-    );
+    lzma_filters_free(&mut (*coder).filters, allocator);
     threads_end(coder, allocator);
     (*(*coder).shared).mem_in_use = 0;
     (*(*coder).shared).mem_cached = 0;

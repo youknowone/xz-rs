@@ -128,6 +128,37 @@ unsafe fn c_mut<'a, T>(ptr: *mut T) -> &'a mut T {
     }
 }
 
+/// The chain that C passes as an array ending with `LZMA_VLI_UNKNOWN`, without
+/// that last entry.
+///
+/// NULL is an empty chain. In C every function that reads the chain through
+/// `lzma_validate_chain` rejects the two together, so a wrapper tests for NULL
+/// only where C tells them apart.
+///
+/// A chain has `LZMA_FILTERS_MAX` filters at most. One more is read, to show
+/// xz-core that there are too many, and no further.
+///
+/// # Safety
+/// `filters` must be NULL or valid for reads up to the end of the chain.
+unsafe fn c_filters<'a>(filters: *const lzma_filter) -> &'a [lzma_filter] {
+    c_filters_up_to(filters, LZMA_FILTERS_MAX as usize + 1)
+}
+
+/// [`c_filters`] with another limit.
+///
+/// # Safety
+/// `filters` must be NULL or valid for reads up to the end of the chain.
+unsafe fn c_filters_up_to<'a>(filters: *const lzma_filter, max: usize) -> &'a [lzma_filter] {
+    if filters.is_null() {
+        return &[];
+    }
+    let mut len = 0;
+    while len < max && (*filters.add(len)).id != LZMA_VLI_UNKNOWN {
+        len += 1;
+    }
+    core::slice::from_raw_parts(filters, len)
+}
+
 #[repr(C)]
 pub struct lzma_options_bcj {
     pub start_offset: u32,
@@ -507,7 +538,12 @@ pub unsafe extern "C" fn lzma_stream_encoder(
     let Some(strm) = c_stream(strm) else {
         return LZMA_PROG_ERROR;
     };
-    xz_core::common::stream_encoder::lzma_stream_encoder(strm, filters.cast(), check)
+    // C's stream_encoder_init returns LZMA_PROG_ERROR for NULL filters, from inside
+    // the init function lzma_next_strm_init calls once the stream is initialised.
+    if filters.is_null() {
+        return strm_init_failed(strm);
+    }
+    xz_core::common::stream_encoder::lzma_stream_encoder(strm, c_filters(filters), check)
 }
 
 #[unsafe(no_mangle)]
@@ -589,8 +625,12 @@ pub unsafe extern "C" fn lzma_stream_buffer_encode(
     out_pos: *mut size_t,
     out_size: size_t,
 ) -> lzma_ret {
+    // An empty chain is valid here as long as there is no input, NULL never is.
+    if filters.is_null() {
+        return LZMA_PROG_ERROR;
+    }
     xz_core::common::stream_buffer_encoder::lzma_stream_buffer_encode(
-        filters.cast(),
+        c_filters(filters),
         check,
         normalize_c_allocator(allocator).cast(),
         input,
@@ -648,21 +688,36 @@ pub unsafe extern "C" fn lzma_filters_copy(
     dest: *mut lzma_filter,
     allocator: *const lzma_allocator,
 ) -> lzma_ret {
-    xz_core::common::filter_common::lzma_filters_copy(
-        src.cast(),
-        dest.cast(),
+    if src.is_null() || dest.is_null() {
+        return LZMA_PROG_ERROR;
+    }
+    let src = c_filters(src);
+    let len = src.len();
+    // `dest` may be uninitialised, may be `src`, and needs no more room than the
+    // chain takes, so it is written only here and only that far, as in C.
+    let mut copy = [lzma_filter {
+        id: LZMA_VLI_UNKNOWN,
+        options: core::ptr::null_mut(),
+    }; LZMA_FILTERS_MAX as usize + 1];
+    let ret = xz_core::common::filter_common::lzma_filters_copy(
+        src,
+        &mut copy,
         normalize_c_allocator(allocator).cast(),
-    )
+    );
+    if ret == LZMA_OK {
+        core::ptr::copy_nonoverlapping(copy.as_ptr(), dest, len + 1);
+    }
+    ret
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lzma_raw_encoder_memusage(filters: *const lzma_filter) -> u64 {
-    xz_core::common::filter_encoder::lzma_raw_encoder_memusage(filters.cast())
+    xz_core::common::filter_encoder::lzma_raw_encoder_memusage(c_filters(filters))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lzma_raw_decoder_memusage(filters: *const lzma_filter) -> u64 {
-    xz_core::common::filter_decoder::lzma_raw_decoder_memusage(filters.cast())
+    xz_core::common::filter_decoder::lzma_raw_decoder_memusage(c_filters(filters))
 }
 
 #[unsafe(no_mangle)]
@@ -673,7 +728,7 @@ pub unsafe extern "C" fn lzma_raw_encoder(
     let Some(strm) = c_stream(strm) else {
         return LZMA_PROG_ERROR;
     };
-    xz_core::common::filter_encoder::lzma_raw_encoder(strm, filters.cast())
+    xz_core::common::filter_encoder::lzma_raw_encoder(strm, c_filters(filters))
 }
 
 #[unsafe(no_mangle)]
@@ -684,7 +739,7 @@ pub unsafe extern "C" fn lzma_raw_decoder(
     let Some(strm) = c_stream(strm) else {
         return LZMA_PROG_ERROR;
     };
-    xz_core::common::filter_decoder::lzma_raw_decoder(strm, filters.cast())
+    xz_core::common::filter_decoder::lzma_raw_decoder(strm, c_filters(filters))
 }
 
 #[unsafe(no_mangle)]
@@ -695,7 +750,7 @@ pub unsafe extern "C" fn lzma_filters_update(
     let Some(strm) = c_stream(strm) else {
         return LZMA_PROG_ERROR;
     };
-    xz_core::common::filter_encoder::lzma_filters_update(strm, filters.cast())
+    xz_core::common::filter_encoder::lzma_filters_update(strm, c_filters(filters))
 }
 
 /* `lzma/filter.h`: raw buffer */
@@ -711,7 +766,7 @@ pub unsafe extern "C" fn lzma_raw_buffer_encode(
     out_size: size_t,
 ) -> lzma_ret {
     xz_core::common::filter_buffer_encoder::lzma_raw_buffer_encode(
-        filters.cast(),
+        c_filters(filters),
         normalize_c_allocator(allocator).cast(),
         input,
         in_size,
@@ -733,7 +788,7 @@ pub unsafe extern "C" fn lzma_raw_buffer_decode(
     out_size: size_t,
 ) -> lzma_ret {
     xz_core::common::filter_buffer_decoder::lzma_raw_buffer_decode(
-        filters.cast(),
+        c_filters(filters),
         normalize_c_allocator(allocator).cast(),
         input,
         in_pos,
@@ -789,7 +844,9 @@ pub unsafe extern "C" fn lzma_properties_decode(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lzma_mt_block_size(filters: *const lzma_filter) -> u64 {
-    xz_core::common::filter_encoder::lzma_mt_block_size(filters.cast())
+    // The one function that accepts a chain of any length. C answers NULL and an
+    // empty chain the same.
+    xz_core::common::filter_encoder::lzma_mt_block_size(c_filters_up_to(filters, usize::MAX))
 }
 
 /* `lzma/lzma12.h` */
@@ -1484,8 +1541,13 @@ pub unsafe extern "C" fn lzma_filters_free(
     filters: *mut lzma_filter,
     allocator: *const lzma_allocator,
 ) {
+    // C does nothing for NULL.
+    let len = c_filters(filters).len();
+    if len == 0 {
+        return;
+    }
     xz_core::common::filter_common::lzma_filters_free(
-        filters.cast(),
+        core::slice::from_raw_parts_mut(filters, len),
         normalize_c_allocator(allocator).cast(),
     )
 }

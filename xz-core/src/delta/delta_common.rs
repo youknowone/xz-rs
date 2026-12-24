@@ -14,7 +14,7 @@ pub(crate) unsafe fn delta_coder_end(
 pub(crate) unsafe fn lzma_delta_coder_init<T: DeltaCoder>(
     next: *mut lzma_next_coder,
     allocator: *const lzma_allocator,
-    filters: *const lzma_filter_info,
+    filters: &[lzma_filter_info],
 ) -> lzma_ret {
     let mut wrapper: *mut T = (*next).coder_as::<T>();
     if wrapper.is_null() {
@@ -31,10 +31,10 @@ pub(crate) unsafe fn lzma_delta_coder_init<T: DeltaCoder>(
         }));
     }
     let coder: *mut lzma_delta_coder = (*wrapper).delta();
-    if lzma_delta_coder_memusage((*filters).options) == UINT64_MAX {
+    if lzma_delta_coder_memusage(filters[0].options) == UINT64_MAX {
         return LZMA_OPTIONS_ERROR;
     }
-    let opt: *const lzma_options_delta = (*filters).options as *const lzma_options_delta;
+    let opt: *const lzma_options_delta = filters[0].options as *const lzma_options_delta;
     (*coder).distance = (*opt).dist as size_t;
     (*coder).pos = 0;
     core::ptr::write_bytes(
@@ -45,7 +45,7 @@ pub(crate) unsafe fn lzma_delta_coder_init<T: DeltaCoder>(
     lzma_next_filter_init(
         ::core::ptr::addr_of_mut!((*coder).next),
         allocator,
-        filters.offset(1),
+        &filters[1..],
     )
 }
 pub(crate) unsafe fn lzma_delta_coder_memusage(options: *const c_void) -> u64 {

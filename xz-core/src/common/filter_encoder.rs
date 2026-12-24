@@ -33,7 +33,7 @@ static encoders: [lzma_filter_encoder; 12] = [
                 as unsafe fn(
                     *mut lzma_next_coder,
                     *const lzma_allocator,
-                    *const lzma_filter_info,
+                    &[lzma_filter_info],
                 ) -> lzma_ret,
         ),
         memusage: Some(lzma_lzma_encoder_memusage as unsafe fn(*const c_void) -> u64),
@@ -49,7 +49,7 @@ static encoders: [lzma_filter_encoder; 12] = [
                 as unsafe fn(
                     *mut lzma_next_coder,
                     *const lzma_allocator,
-                    *const lzma_filter_info,
+                    &[lzma_filter_info],
                 ) -> lzma_ret,
         ),
         memusage: Some(lzma_lzma_encoder_memusage as unsafe fn(*const c_void) -> u64),
@@ -65,7 +65,7 @@ static encoders: [lzma_filter_encoder; 12] = [
                 as unsafe fn(
                     *mut lzma_next_coder,
                     *const lzma_allocator,
-                    *const lzma_filter_info,
+                    &[lzma_filter_info],
                 ) -> lzma_ret,
         ),
         memusage: Some(lzma_lzma2_encoder_memusage as unsafe fn(*const c_void) -> u64),
@@ -83,7 +83,7 @@ static encoders: [lzma_filter_encoder; 12] = [
                 as unsafe fn(
                     *mut lzma_next_coder,
                     *const lzma_allocator,
-                    *const lzma_filter_info,
+                    &[lzma_filter_info],
                 ) -> lzma_ret,
         ),
         memusage: None,
@@ -103,7 +103,7 @@ static encoders: [lzma_filter_encoder; 12] = [
                 as unsafe fn(
                     *mut lzma_next_coder,
                     *const lzma_allocator,
-                    *const lzma_filter_info,
+                    &[lzma_filter_info],
                 ) -> lzma_ret,
         ),
         memusage: None,
@@ -123,7 +123,7 @@ static encoders: [lzma_filter_encoder; 12] = [
                 as unsafe fn(
                     *mut lzma_next_coder,
                     *const lzma_allocator,
-                    *const lzma_filter_info,
+                    &[lzma_filter_info],
                 ) -> lzma_ret,
         ),
         memusage: None,
@@ -143,7 +143,7 @@ static encoders: [lzma_filter_encoder; 12] = [
                 as unsafe fn(
                     *mut lzma_next_coder,
                     *const lzma_allocator,
-                    *const lzma_filter_info,
+                    &[lzma_filter_info],
                 ) -> lzma_ret,
         ),
         memusage: None,
@@ -163,7 +163,7 @@ static encoders: [lzma_filter_encoder; 12] = [
                 as unsafe fn(
                     *mut lzma_next_coder,
                     *const lzma_allocator,
-                    *const lzma_filter_info,
+                    &[lzma_filter_info],
                 ) -> lzma_ret,
         ),
         memusage: None,
@@ -183,7 +183,7 @@ static encoders: [lzma_filter_encoder; 12] = [
                 as unsafe fn(
                     *mut lzma_next_coder,
                     *const lzma_allocator,
-                    *const lzma_filter_info,
+                    &[lzma_filter_info],
                 ) -> lzma_ret,
         ),
         memusage: None,
@@ -203,7 +203,7 @@ static encoders: [lzma_filter_encoder; 12] = [
                 as unsafe fn(
                     *mut lzma_next_coder,
                     *const lzma_allocator,
-                    *const lzma_filter_info,
+                    &[lzma_filter_info],
                 ) -> lzma_ret,
         ),
         memusage: None,
@@ -223,7 +223,7 @@ static encoders: [lzma_filter_encoder; 12] = [
                 as unsafe fn(
                     *mut lzma_next_coder,
                     *const lzma_allocator,
-                    *const lzma_filter_info,
+                    &[lzma_filter_info],
                 ) -> lzma_ret,
         ),
         memusage: None,
@@ -243,7 +243,7 @@ static encoders: [lzma_filter_encoder; 12] = [
                 as unsafe fn(
                     *mut lzma_next_coder,
                     *const lzma_allocator,
-                    *const lzma_filter_info,
+                    &[lzma_filter_info],
                 ) -> lzma_ret,
         ),
         memusage: Some(lzma_delta_coder_memusage as unsafe fn(*const c_void) -> u64),
@@ -255,11 +255,6 @@ static encoders: [lzma_filter_encoder; 12] = [
         ),
     },
 ];
-#[inline(always)]
-unsafe fn reversed_filter_slot(filters: *mut [lzma_filter; 5], index: usize) -> *mut lzma_filter {
-    debug_assert!(index < 5);
-    (filters as *mut lzma_filter).add(index)
-}
 #[inline(always)]
 unsafe fn supported_action_slot(actions: *mut bool, index: lzma_action) -> *mut bool {
     debug_assert!((index as usize) < 5);
@@ -285,41 +280,29 @@ unsafe fn coder_find(id: lzma_vli) -> *const lzma_filter_coder {
 pub fn lzma_filter_encoder_is_supported(id: lzma_vli) -> lzma_bool {
     !encoder_find(id).is_null() as lzma_bool
 }
-pub unsafe fn lzma_filters_update(strm: &mut lzma_stream, filters: *const lzma_filter) -> lzma_ret {
+pub unsafe fn lzma_filters_update(strm: &mut lzma_stream, filters: &[lzma_filter]) -> lzma_ret {
     if !(*(*strm).internal).next.can_update() {
         return LZMA_PROG_ERROR;
     }
+    let filters = lzma_filter_chain(filters);
     if lzma_raw_encoder_memusage(filters) == UINT64_MAX {
         return LZMA_OPTIONS_ERROR;
     }
-    let mut count: size_t = 1;
-    while (*filters.add(count)).id != LZMA_VLI_UNKNOWN {
-        count += 1;
+    let count = filters.len();
+    let mut reversed_filters = NO_FILTERS;
+    for (i, filter) in filters.iter().enumerate() {
+        reversed_filters[count - i - 1] = *filter;
     }
-    let mut reversed_filters: [lzma_filter; 5] = [lzma_filter {
-        id: 0,
-        options: core::ptr::null_mut(),
-    }; 5];
-    let mut i: size_t = 0;
-    while i < count {
-        *reversed_filter_slot(
-            ::core::ptr::addr_of_mut!(reversed_filters),
-            (count - i - 1) as usize,
-        ) = *filters.add(i);
-        i += 1;
-    }
-    (*reversed_filter_slot(::core::ptr::addr_of_mut!(reversed_filters), count as usize)).id =
-        LZMA_VLI_UNKNOWN;
     (*(*strm).internal).next.update(
         crate::common::common::lzma_stream_allocator(strm),
         filters,
-        ::core::ptr::addr_of_mut!(reversed_filters) as *mut lzma_filter,
+        &reversed_filters[..count],
     )
 }
 pub unsafe fn lzma_raw_encoder_init(
     next: *mut lzma_next_coder,
     allocator: *const lzma_allocator,
-    filters: *const lzma_filter,
+    filters: &[lzma_filter],
 ) -> lzma_ret {
     lzma_raw_coder_init(
         next,
@@ -329,7 +312,7 @@ pub unsafe fn lzma_raw_encoder_init(
         true,
     )
 }
-pub unsafe fn lzma_raw_encoder(strm: &mut lzma_stream, filters: *const lzma_filter) -> lzma_ret {
+pub unsafe fn lzma_raw_encoder(strm: &mut lzma_stream, filters: &[lzma_filter]) -> lzma_ret {
     let ret: lzma_ret = lzma_strm_init(strm);
     if ret != LZMA_OK {
         return ret;
@@ -359,31 +342,25 @@ pub unsafe fn lzma_raw_encoder(strm: &mut lzma_stream, filters: *const lzma_filt
     ) = true;
     LZMA_OK
 }
-pub unsafe fn lzma_raw_encoder_memusage(filters: *const lzma_filter) -> u64 {
+pub unsafe fn lzma_raw_encoder_memusage(filters: &[lzma_filter]) -> u64 {
     lzma_raw_coder_memusage(
         coder_find as unsafe fn(lzma_vli) -> *const lzma_filter_coder,
         filters,
     )
 }
-pub unsafe fn lzma_mt_block_size(filters: *const lzma_filter) -> u64 {
-    if filters.is_null() {
-        return UINT64_MAX;
-    }
+pub unsafe fn lzma_mt_block_size(filters: &[lzma_filter]) -> u64 {
     let mut max: u64 = 0;
-    let mut i: size_t = 0;
-    while (*filters.add(i)).id != LZMA_VLI_UNKNOWN {
-        let fe: *const lzma_filter_encoder =
-            encoder_find((*filters.add(i)).id) as *const lzma_filter_encoder;
+    for filter in lzma_filter_chain(filters) {
+        let fe: *const lzma_filter_encoder = encoder_find(filter.id);
         if fe.is_null() {
             return UINT64_MAX;
         }
         if let Some(block_size) = (*fe).block_size {
-            let size: u64 = block_size((*filters.add(i)).options) as u64;
+            let size: u64 = block_size(filter.options) as u64;
             if size > max {
                 max = size;
             }
         }
-        i += 1;
     }
     if max == 0 { UINT64_MAX } else { max }
 }

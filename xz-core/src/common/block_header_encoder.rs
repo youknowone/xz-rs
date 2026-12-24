@@ -1,8 +1,7 @@
 use crate::common::filter_flags_encoder::{lzma_filter_flags_encode, lzma_filter_flags_size};
 use crate::types::*;
 /// # Safety
-/// `block.filters` must be a NULL-or-`LZMA_VLI_UNKNOWN`-terminated array of at
-/// most `LZMA_FILTERS_MAX` entries; it is walked as a bare pointer.
+/// `block.filters` must be NULL or a chain that `LZMA_VLI_UNKNOWN` ends.
 pub unsafe fn lzma_block_header_size(block: &mut lzma_block) -> lzma_ret {
     if block.version > 1 {
         return LZMA_OPTIONS_ERROR;
@@ -22,21 +21,20 @@ pub unsafe fn lzma_block_header_size(block: &mut lzma_block) -> lzma_ret {
         }
         size += add_0;
     }
-    if block.filters.is_null() || (*block.filters).id == LZMA_VLI_UNKNOWN {
+    let filters = c_filters(block.filters);
+    if filters.is_empty() {
         return LZMA_PROG_ERROR;
     }
-    let mut i: size_t = 0;
-    while (*block.filters.add(i)).id != LZMA_VLI_UNKNOWN {
-        if i == LZMA_FILTERS_MAX as size_t {
+    for (i, filter) in filters.iter().enumerate() {
+        if i == LZMA_FILTERS_MAX as usize {
             return LZMA_PROG_ERROR;
         }
         let mut add_1: u32 = 0;
-        let ret_: lzma_ret = lzma_filter_flags_size(&mut add_1, c_ref(block.filters.add(i)));
+        let ret_: lzma_ret = lzma_filter_flags_size(&mut add_1, filter);
         if ret_ != LZMA_OK {
             return ret_;
         }
         size += add_1;
-        i += 1;
     }
     block.header_size = (size + 3) & !(3);
     LZMA_OK
@@ -79,25 +77,20 @@ pub unsafe fn lzma_block_header_encode(block: &lzma_block, out: &mut [u8]) -> lz
         }
         out[1] |= 0x80;
     }
-    if block.filters.is_null() || (*block.filters).id == LZMA_VLI_UNKNOWN {
+    let filters = c_filters(block.filters);
+    if filters.is_empty() {
         return LZMA_PROG_ERROR;
     }
-    let mut filter_count: size_t = 0;
-    loop {
-        if filter_count == LZMA_FILTERS_MAX as size_t {
+    for (i, filter) in filters.iter().enumerate() {
+        if i == LZMA_FILTERS_MAX as usize {
             return LZMA_PROG_ERROR;
         }
-        let ret__1: lzma_ret =
-            lzma_filter_flags_encode(c_ref(block.filters.add(filter_count)), out, &mut out_pos);
+        let ret__1: lzma_ret = lzma_filter_flags_encode(filter, out, &mut out_pos);
         if ret__1 != LZMA_OK {
             return ret__1;
         }
-        filter_count += 1;
-        if (*block.filters.add(filter_count)).id == LZMA_VLI_UNKNOWN {
-            break;
-        }
     }
-    out[1] |= (filter_count - 1) as u8;
+    out[1] |= (filters.len() - 1) as u8;
     out[out_pos..].fill(0);
     write32le(crc_out, crc32(out, 0));
     LZMA_OK

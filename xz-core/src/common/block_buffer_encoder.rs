@@ -145,7 +145,7 @@ unsafe fn block_encode_normal(
     let mut ret: lzma_ret = lzma_raw_encoder_init(
         ::core::ptr::addr_of_mut!(raw_encoder),
         allocator,
-        block.filters,
+        c_filters(block.filters),
     );
     if ret == LZMA_OK {
         let mut in_pos: size_t = 0;

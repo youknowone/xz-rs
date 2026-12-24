@@ -7,8 +7,8 @@ use crate::types::*;
 ///
 /// # Safety
 /// `block.filters` must point at an array of `LZMA_FILTERS_MAX + 1` entries;
-/// it is filled through a bare pointer. On success each entry's `options`
-/// owns an allocation from `allocator`.
+/// all of them are written. On success each entry's `options` owns an
+/// allocation from `allocator`.
 pub unsafe fn lzma_block_header_decode(
     block: &mut lzma_block,
     allocator: *const lzma_allocator,
@@ -17,12 +17,10 @@ pub unsafe fn lzma_block_header_decode(
     if block.filters.is_null() {
         return LZMA_PROG_ERROR;
     }
-    let mut i: size_t = 0;
-    while i <= LZMA_FILTERS_MAX as size_t {
-        (*block.filters.add(i)).id = LZMA_VLI_UNKNOWN;
-        (*block.filters.add(i)).options = core::ptr::null_mut();
-        i += 1;
-    }
+    // Written before it is borrowed: the caller need not have initialised it.
+    let filters = block.filters.cast::<[lzma_filter; FILTER_ARRAY_SIZE]>();
+    filters.write(NO_FILTERS);
+    let filters = &mut *filters;
     if block.version > 1 {
         block.version = 1;
     }
@@ -79,15 +77,15 @@ pub unsafe fn lzma_block_header_decode(
     let mut i_0: size_t = 0;
     while i_0 < filter_count {
         let ret: lzma_ret =
-            lzma_filter_flags_decode(c_mut(block.filters.add(i_0)), allocator, input, &mut in_pos);
+            lzma_filter_flags_decode(&mut filters[i_0], allocator, input, &mut in_pos);
         if ret != LZMA_OK {
-            lzma_filters_free(block.filters, allocator);
+            lzma_filters_free(filters, allocator);
             return ret;
         }
         i_0 += 1;
     }
     if input[in_pos..].iter().any(|&b| b != 0) {
-        lzma_filters_free(block.filters, allocator);
+        lzma_filters_free(filters, allocator);
         return LZMA_OPTIONS_ERROR;
     }
     LZMA_OK

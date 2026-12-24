@@ -53,7 +53,7 @@ unsafe fn sparc_code(
 unsafe fn sparc_coder_init(
     next: *mut lzma_next_coder,
     allocator: *const lzma_allocator,
-    filters: *const lzma_filter_info,
+    filters: &[lzma_filter_info],
     is_encoder: bool,
 ) -> lzma_ret {
     lzma_simple_coder_init(
@@ -70,14 +70,14 @@ unsafe fn sparc_coder_init(
 pub(crate) unsafe fn lzma_simple_sparc_encoder_init(
     next: *mut lzma_next_coder,
     allocator: *const lzma_allocator,
-    filters: *const lzma_filter_info,
+    filters: &[lzma_filter_info],
 ) -> lzma_ret {
     sparc_coder_init(next, allocator, filters, true)
 }
 pub(crate) unsafe fn lzma_simple_sparc_decoder_init(
     next: *mut lzma_next_coder,
     allocator: *const lzma_allocator,
-    filters: *const lzma_filter_info,
+    filters: &[lzma_filter_info],
 ) -> lzma_ret {
     sparc_coder_init(next, allocator, filters, false)
 }

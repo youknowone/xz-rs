@@ -896,12 +896,7 @@ unsafe fn str_to_filters(
         temp_filters[i_0 as usize].id = LZMA_VLI_UNKNOWN;
         temp_filters[i_0 as usize].options = core::ptr::null_mut();
         if flags & LZMA_STR_NO_VALIDATION as u32 == 0 {
-            let mut dummy: size_t = 0;
-            let ret: lzma_ret = lzma_validate_chain(
-                ::core::ptr::addr_of_mut!(temp_filters) as *mut lzma_filter,
-                ::core::ptr::addr_of_mut!(dummy),
-            );
-            if ret != LZMA_OK {
+            if lzma_validate_chain(&temp_filters).is_err() {
                 errmsg = b"Invalid filter chain ('lzma2' missing at the end?)\0" as *const u8
                     as *const c_char;
             } else {
@@ -1283,7 +1278,7 @@ mod tests {
             assert_eq!((*opts).nice_len, 100);
             assert_eq!((*opts).mf, LZMA_MF_HC4);
             assert_eq!((*opts).depth, 7);
-            lzma_filters_free(filters.as_mut_ptr(), core::ptr::null());
+            lzma_filters_free(&mut filters, core::ptr::null());
         }
     }
 }

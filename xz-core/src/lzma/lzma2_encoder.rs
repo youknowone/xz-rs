@@ -224,12 +224,12 @@ pub(crate) unsafe fn lzma2_encoder_end(
 }
 pub(crate) unsafe fn lzma2_encoder_options_update(
     coder: &mut lzma_lzma2_coder,
-    filter: *const lzma_filter,
+    filter: &lzma_filter,
 ) -> lzma_ret {
-    if (*filter).options.is_null() || coder.sequence != SEQ_INIT {
+    if filter.options.is_null() || coder.sequence != SEQ_INIT {
         return LZMA_PROG_ERROR;
     }
-    let opt: *const lzma_options_lzma = (*filter).options as *const lzma_options_lzma;
+    let opt: *const lzma_options_lzma = filter.options as *const lzma_options_lzma;
     if coder.opt_cur.lc != (*opt).lc
         || coder.opt_cur.lp != (*opt).lp
         || coder.opt_cur.pb != (*opt).pb
@@ -295,7 +295,7 @@ unsafe fn lzma2_encoder_init(
 pub(crate) unsafe fn lzma_lzma2_encoder_init(
     next: *mut lzma_next_coder,
     allocator: *const lzma_allocator,
-    filters: *const lzma_filter_info,
+    filters: &[lzma_filter_info],
 ) -> lzma_ret {
     lzma_lz_encoder_init(
         next,

@@ -6,7 +6,5 @@ pub fn lzma_easy_decoder_memusage(preset: u32) -> u64 {
     if lzma_easy_preset(&mut opt_easy, preset) {
         return UINT32_MAX as u64;
     }
-    unsafe {
-        lzma_raw_decoder_memusage(::core::ptr::addr_of_mut!(opt_easy.filters) as *mut lzma_filter)
-    }
+    unsafe { lzma_raw_decoder_memusage(&opt_easy.filters) }
 }
