@@ -24,18 +24,9 @@ use liblzma_sys::{
     lzma_stream_flags as BackendStreamFlags, lzma_stream_footer_decode,
 };
 #[cfg(feature = "xz-core-custom-allocator")]
-use xz_core::alloc::{c_allocator, rust_allocator};
+use xz_core::alloc::{Allocator, c_allocator, rust_allocator};
 #[cfg(feature = "xz-core")]
-use xz_core::check::{crc32_fast::lzma_crc32, crc64_fast::lzma_crc64};
-#[cfg(feature = "xz-core")]
-use xz_core::common::{
-    easy_buffer_encoder::lzma_easy_buffer_encode,
-    index::{lzma_index_end, lzma_index_uncompressed_size},
-    index_decoder::lzma_index_buffer_decode,
-    stream_buffer_decoder::lzma_stream_buffer_decode,
-    stream_buffer_encoder::lzma_stream_buffer_bound,
-    stream_flags_decoder::lzma_stream_footer_decode,
-};
+use xz_core::common::stream_buffer_encoder::lzma_stream_buffer_bound;
 #[cfg(feature = "xz-core")]
 use xz_core::types::{
     LZMA_CHECK_CRC64, LZMA_OK, LZMA_STREAM_HEADER_SIZE, lzma_index as BackendIndex,
@@ -55,6 +46,14 @@ const BACKEND_NAME: &str = "xz-core";
 const BACKEND_NAME: &str = "liblzma-sys";
 #[cfg(feature = "xz-sys")]
 const BACKEND_NAME: &str = "xz-sys";
+
+/// What this passes for the default allocator.
+#[cfg(feature = "xz-core")]
+const DEFAULT_ALLOCATOR: xz_core::alloc::Allocator<'static> = xz_core::alloc::Allocator::GLOBAL;
+#[cfg(feature = "liblzma-sys")]
+const DEFAULT_ALLOCATOR: *const liblzma_sys::lzma_allocator = ptr::null();
+#[cfg(feature = "xz-sys")]
+const DEFAULT_ALLOCATOR: *const xz_sys::lzma_allocator = ptr::null();
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Workload {
@@ -97,8 +96,33 @@ struct Config {
 #[derive(Debug)]
 struct Measurement {
     elapsed: Duration,
+    cpu: Duration,
     throughput_mib_s: f64,
     digest: u64,
+}
+
+// Wall clock counts the time the process spends descheduled, so on a loaded
+// machine it measures the rest of the system as much as the backend. Thread
+// CPU time only advances while this thread is on a core, which keeps the
+// backend comparison usable when the machine is busy. It still cannot tell a
+// performance core from an efficiency one, so callers should compare minima
+// over several rounds rather than single measurements.
+#[cfg(unix)]
+fn thread_cpu_time() -> Duration {
+    let mut ts = std::mem::MaybeUninit::<libc::timespec>::zeroed();
+    let ret = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, ts.as_mut_ptr()) };
+    if ret != 0 {
+        return Duration::ZERO;
+    }
+    let ts = unsafe { ts.assume_init() };
+    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+}
+
+// Reported as zero rather than silently substituting the wall clock, so a
+// platform without a thread CPU clock is visible in the output.
+#[cfg(not(unix))]
+fn thread_cpu_time() -> Duration {
+    Duration::ZERO
 }
 
 fn main() {
@@ -485,15 +509,18 @@ where
         digest ^= black_box(work());
     }
 
+    let cpu_start = thread_cpu_time();
     let start = Instant::now();
     for _ in 0..iters {
         digest ^= black_box(work());
     }
     let elapsed = start.elapsed();
+    let cpu = thread_cpu_time().saturating_sub(cpu_start);
     let mib = (bytes_per_iter as f64 * iters as f64) / (1024.0 * 1024.0);
 
     Measurement {
         elapsed,
+        cpu,
         throughput_mib_s: mib / elapsed.as_secs_f64(),
         digest,
     }
@@ -501,10 +528,11 @@ where
 
 fn print_measurement(measurement: &Measurement, iters: usize) {
     println!(
-        "{}: total={:.3?} ns_per_iter={:.0} throughput_mib_s={:.2} digest={:#x}",
+        "{}: total={:.3?} ns_per_iter={:.0} cpu_ns_per_iter={:.0} throughput_mib_s={:.2} digest={:#x}",
         BACKEND_NAME,
         measurement.elapsed,
         measurement.elapsed.as_nanos() as f64 / iters as f64,
+        measurement.cpu.as_nanos() as f64 / iters as f64,
         measurement.throughput_mib_s,
         measurement.digest
     );
@@ -529,29 +557,29 @@ unsafe fn backend_encode(input: &[u8], preset: u32, allocator: AllocatorPolicy) 
     #[cfg(feature = "xz-core-custom-allocator")]
     let allocator_storage;
     #[cfg(feature = "xz-core-custom-allocator")]
-    let allocator_ptr = match allocator {
-        AllocatorPolicy::Default => ptr::null(),
+    let allocator_arg = match allocator {
+        AllocatorPolicy::Default => DEFAULT_ALLOCATOR,
         AllocatorPolicy::Rust => {
             allocator_storage = rust_allocator();
-            &allocator_storage
+            unsafe { Allocator::from_ptr(ptr::NonNull::from(&allocator_storage)) }
         }
         AllocatorPolicy::C => {
             allocator_storage = c_allocator();
-            &allocator_storage
+            unsafe { Allocator::from_ptr(ptr::NonNull::from(&allocator_storage)) }
         }
     };
 
     #[cfg(not(feature = "xz-core-custom-allocator"))]
-    let allocator_ptr = {
+    let allocator_arg = {
         debug_assert_eq!(allocator, AllocatorPolicy::Default);
-        ptr::null()
+        DEFAULT_ALLOCATOR
     };
 
     let ret = unsafe {
         lzma_easy_buffer_encode(
             preset,
             LZMA_CHECK_CRC64,
-            allocator_ptr,
+            allocator_arg,
             input.as_ptr(),
             input.len(),
             out.as_mut_ptr(),
@@ -573,7 +601,7 @@ unsafe fn backend_decode(compressed: &[u8], out_size: usize) -> Vec<u8> {
         lzma_stream_buffer_decode(
             &mut memlimit,
             0,
-            ptr::null(),
+            DEFAULT_ALLOCATOR,
             compressed.as_ptr(),
             &mut in_pos,
             compressed.len(),
@@ -595,6 +623,128 @@ unsafe fn backend_decode(compressed: &[u8], out_size: usize) -> Vec<u8> {
     );
     out.truncate(out_pos);
     out
+}
+
+/// xz-core takes the buffer as a slice; the other two backends take a pointer
+/// and a size. These keep one shape for the shared code below.
+#[cfg(feature = "xz-core")]
+unsafe fn lzma_crc32(buf: *const u8, size: usize, crc: u32) -> u32 {
+    xz_core::check::crc32_fast::crc32(unsafe { core::slice::from_raw_parts(buf, size) }, crc)
+}
+
+#[cfg(feature = "xz-core")]
+unsafe fn lzma_crc64(buf: *const u8, size: usize, crc: u64) -> u64 {
+    xz_core::check::crc64_fast::crc64(unsafe { core::slice::from_raw_parts(buf, size) }, crc)
+}
+
+/// xz-core takes slices; the other two backends take pointers and sizes. This keeps
+/// one shape for the shared code below.
+#[cfg(feature = "xz-core")]
+unsafe fn lzma_easy_buffer_encode(
+    preset: u32,
+    check: xz_core::types::lzma_check,
+    allocator: xz_core::alloc::Allocator<'_>,
+    input: *const u8,
+    in_size: usize,
+    out: *mut u8,
+    out_pos: &mut usize,
+    out_size: usize,
+) -> xz_core::types::lzma_ret {
+    unsafe {
+        xz_core::common::easy_buffer_encoder::lzma_easy_buffer_encode(
+            preset,
+            check,
+            allocator,
+            core::slice::from_raw_parts(input, in_size),
+            core::slice::from_raw_parts_mut(out, out_size).into(),
+            out_pos,
+        )
+    }
+}
+
+/// xz-core takes the buffers as types of its own; the other two backends take pointers
+/// and sizes. This keeps one shape for the shared code below.
+#[cfg(feature = "xz-core")]
+unsafe fn lzma_stream_buffer_decode(
+    memlimit: &mut u64,
+    flags: u32,
+    allocator: xz_core::alloc::Allocator<'_>,
+    input: *const u8,
+    in_pos: &mut usize,
+    in_size: usize,
+    out: *mut u8,
+    out_pos: &mut usize,
+    out_size: usize,
+) -> xz_core::types::lzma_ret {
+    unsafe {
+        xz_core::common::stream_buffer_decoder::lzma_stream_buffer_decode(
+            memlimit,
+            flags,
+            allocator,
+            core::slice::from_raw_parts(input, in_size).into(),
+            in_pos,
+            core::slice::from_raw_parts_mut(out, out_size).into(),
+            out_pos,
+        )
+    }
+}
+
+/// xz-core takes references and a slice; the other two backends take pointers and a
+/// size. This keeps one shape for the shared code below.
+#[cfg(feature = "xz-core")]
+unsafe fn lzma_index_buffer_decode(
+    i: *mut *mut BackendIndex,
+    memlimit: &mut u64,
+    allocator: xz_core::alloc::Allocator<'_>,
+    input: *const u8,
+    in_pos: &mut usize,
+    in_size: usize,
+) -> xz_core::types::lzma_ret {
+    unsafe {
+        // The caller leaves the slot uninitialised, which `&mut` may not cover.
+        i.write(ptr::null_mut());
+        xz_core::common::index_decoder::lzma_index_buffer_decode(
+            &mut *i,
+            memlimit,
+            allocator,
+            core::slice::from_raw_parts(input, in_size),
+            in_pos,
+        )
+    }
+}
+
+/// xz-core takes a non-null pointer to the Index it frees; the other two
+/// backends take a nullable one.
+#[cfg(feature = "xz-core")]
+unsafe fn lzma_index_end(i: *mut BackendIndex, allocator: xz_core::alloc::Allocator<'_>) {
+    unsafe {
+        xz_core::common::index::lzma_index_end(
+            ptr::NonNull::new(i).expect("index_buffer_decode returned no Index"),
+            allocator,
+        )
+    }
+}
+
+/// xz-core takes the Index by reference; the other two backends take a bare
+/// pointer. This keeps one shape for the shared code below.
+#[cfg(feature = "xz-core")]
+unsafe fn lzma_index_uncompressed_size(i: *const BackendIndex) -> u64 {
+    unsafe { xz_core::common::index::lzma_index_uncompressed_size(&*i) }
+}
+
+/// xz-core states the twelve-byte Stream Footer in the type; the other two
+/// backends take a bare pointer. This keeps one shape for the shared code below.
+#[cfg(feature = "xz-core")]
+unsafe fn lzma_stream_footer_decode(
+    options: *mut BackendStreamFlags,
+    input: *const u8,
+) -> xz_core::types::lzma_ret {
+    unsafe {
+        xz_core::common::stream_flags_decoder::lzma_stream_footer_decode(
+            &mut *options,
+            &*input.cast(),
+        )
+    }
 }
 
 unsafe fn backend_uncompressed_size(compressed: &[u8]) -> u64 {
@@ -622,7 +772,7 @@ unsafe fn backend_uncompressed_size(compressed: &[u8]) -> u64 {
         lzma_index_buffer_decode(
             index.as_mut_ptr(),
             &mut memlimit,
-            ptr::null(),
+            DEFAULT_ALLOCATOR,
             index_bytes.as_ptr(),
             &mut index_pos,
             index_bytes.len(),
@@ -634,6 +784,6 @@ unsafe fn backend_uncompressed_size(compressed: &[u8]) -> u64 {
     );
     let index = unsafe { index.assume_init() };
     let size = unsafe { lzma_index_uncompressed_size(index) };
-    unsafe { lzma_index_end(index, ptr::null()) };
+    unsafe { lzma_index_end(index, DEFAULT_ALLOCATOR) };
     size
 }

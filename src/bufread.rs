@@ -6,7 +6,7 @@ use std::io::prelude::*;
 #[cfg(feature = "parallel")]
 use crate::stream::MtStreamBuilder;
 use crate::stream::{Action, Check, Status, Stream};
-use crate::sys as liblzma_sys;
+use crate::sys;
 
 /// A xz encoder, or compressor.
 ///
@@ -134,12 +134,15 @@ impl<R: BufRead> Read for XzEncoder<R> {
             };
             self.obj.consume(consumed);
 
-            ret?;
+            let status = ret?;
 
-            // If we haven't ready any data and we haven't hit EOF yet, then we
-            // need to keep asking for more data because if we return that 0
-            // bytes of data have been read then it will be interpreted as EOF.
-            if read == 0 && !eof {
+            // If we haven't read any data and the stream hasn't ended yet,
+            // keep going: before EOF more input is needed, and at EOF a
+            // multithreaded encoder configured with a timeout can report Ok
+            // without producing output while its workers are still
+            // finishing. Returning 0 here would be interpreted as EOF and
+            // truncate the compressed stream.
+            if read == 0 && status == Status::Ok {
                 continue;
             }
             return Ok(read);
@@ -174,6 +177,7 @@ impl<R: BufRead> XzDecoder<R> {
     pub fn new_parallel(r: R) -> Self {
         let stream = MtStreamBuilder::new()
             .memlimit_stop(u64::MAX)
+            .memlimit_threading(crate::stream::default_memlimit_threading())
             .threads(num_cpus::get() as u32)
             .decoder()
             .unwrap();
@@ -184,7 +188,7 @@ impl<R: BufRead> XzDecoder<R> {
     /// input. All the concatenated xz streams from input will be consumed.
     #[inline]
     pub fn new_multi_decoder(r: R) -> XzDecoder<R> {
-        let stream = Stream::new_auto_decoder(u64::MAX, liblzma_sys::LZMA_CONCATENATED).unwrap();
+        let stream = Stream::new_auto_decoder(u64::MAX, sys::LZMA_CONCATENATED).unwrap();
         XzDecoder::new_stream(r, stream)
     }
 
@@ -262,16 +266,25 @@ impl<R: BufRead> Read for XzDecoder<R> {
             self.obj.consume(consumed);
 
             let status = ret?;
-            if read > 0 || eof || status == Status::StreamEnd {
-                if read == 0 && status != Status::StreamEnd {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "premature eof",
-                    ));
-                }
+            if read > 0 || status == Status::StreamEnd {
                 return Ok(read);
             }
-            if consumed == 0 {
+            if eof {
+                // At EOF the decoder is driven with Action::Finish until it
+                // reports StreamEnd. A multithreaded decoder configured with
+                // a timeout can report Ok without progress while its workers
+                // still hold pending output; a genuinely truncated stream
+                // surfaces as MemNeeded (buf error) on a following call.
+                if status == Status::Ok {
+                    continue;
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "premature eof",
+                ));
+            }
+            // The same can happen before EOF, while every worker is busy.
+            if status == Status::MemNeeded {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "corrupt xz stream",
@@ -345,5 +358,43 @@ mod tests {
         let nb_read = decoder_reader.read_to_end(&mut remaining_data).unwrap();
         assert_eq!(nb_read, ADDITIONAL_SIZE);
         assert_eq!(remaining_data, &additional_data[..]);
+    }
+
+    // With a timeout, the decoder returns early while its workers are busy. If it had no
+    // room for input either, that was reported as a corrupt file.
+    #[test]
+    #[cfg(all(feature = "parallel", not(target_family = "wasm")))]
+    fn parallel_decoder_with_a_timeout() {
+        let mut x = 1u32;
+        let data: Vec<u8> = std::iter::repeat_with(|| {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            (x >> 28) as u8
+        })
+        .take(4 << 20)
+        .collect();
+        let encoder = MtStreamBuilder::new()
+            .threads(4)
+            .preset(0)
+            .block_size(1 << 20)
+            .encoder()
+            .unwrap();
+        let mut file = Vec::new();
+        XzEncoder::new_stream(&data[..], encoder)
+            .read_to_end(&mut file)
+            .unwrap();
+        for threads in [1, 2, 4] {
+            let decoder = MtStreamBuilder::new()
+                .threads(threads)
+                .timeout_ms(1)
+                .memlimit_threading(u64::MAX)
+                .memlimit_stop(u64::MAX)
+                .decoder()
+                .unwrap();
+            let mut out = Vec::new();
+            XzDecoder::new_stream(&file[..], decoder)
+                .read_to_end(&mut out)
+                .unwrap();
+            assert!(out == data);
+        }
     }
 }

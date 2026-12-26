@@ -26,7 +26,8 @@ jobs:
             rust: stable
             static: yes
           - os: windows-latest
-            rust: stable-i686-msvc
+            rust: stable-x86_64-msvc
+            target: i686-pc-windows-msvc
           - os: windows-latest
             rust: stable-x86_64-msvc
           - os: windows-latest
@@ -37,7 +38,8 @@ jobs:
             static: yes
             crt_static: yes
           - os: windows-latest
-            rust: stable-i686-gnu
+            rust: stable-x86_64-gnu
+            target: i686-pc-windows-gnu
           - os: windows-latest
             rust: stable-x86_64-gnu
     steps:
@@ -45,7 +47,25 @@ jobs:
       with:
         submodules: true
     - name: Install Rust (rustup)
-      run: rustup update ${{ matrix.rust }} --no-self-update && rustup default ${{ matrix.rust }}
+      run: rustup toolchain install ${{ matrix.rust }} --force-non-host --no-self-update && rustup default ${{ matrix.rust }} --force-non-host
+      shell: bash
+    # Rust 1.100 ships the i686 Windows targets without a compiler that runs on them, so
+    # cross-compile from x86_64. The tests still run, as 32-bit processes.
+    - name: Set target
+      if: matrix.target
+      run: |
+        rustup target add ${{ matrix.target }}
+        echo CARGO_BUILD_TARGET=${{ matrix.target }} >> "$GITHUB_ENV"
+      shell: bash
+    # The MinGW on the runner's PATH is 64-bit only, and rustup has no linker for this target.
+    - name: Install 32-bit MinGW
+      if: matrix.target == 'i686-pc-windows-gnu'
+      run: |
+        /c/msys64/usr/bin/pacman -Sy --noconfirm --needed mingw-w64-i686-gcc
+        # rustc runs the first dlltool on PATH for build scripts too, and this one cannot make
+        # x86_64 import libraries. The runner's own dlltool can.
+        rm /c/msys64/mingw32/bin/dlltool.exe
+        cygpath -w /c/msys64/mingw32/bin >> "$GITHUB_PATH"
       shell: bash
     - uses: Swatinem/rust-cache@v2
       with:
@@ -53,40 +73,29 @@ jobs:
         save-if: ${{ github.event_name != 'pull_request' }}
     - name: Set crt-static
       if: matrix.crt_static == 'yes'
-      run: echo RUSTFLAGS=-Ctarget-feature=+crt-static >> $GITHUB_ENV
+      run: echo RUSTFLAGS=-Ctarget-feature=+crt-static >> "$GITHUB_ENV"
       shell: bash
     - name: Set static
       if: matrix.static == 'yes'
-      run: echo LZMA_API_STATIC=1 >> $GITHUB_ENV
+      run: echo LZMA_API_STATIC=1 >> "$GITHUB_ENV"
       shell: bash
     - name: copy Cargo.lock for msrv check
       if: matrix.rust == '1.88'
       run: |
         cp Cargo.lock.msrv Cargo.lock
-    - run: |
-        cargo test
-        cargo clean -p xz -p liblzma-sys
-    - run: |
-        cargo test --features parallel
-        cargo clean -p xz -p liblzma-sys
-    - run: |
-        cargo test --no-default-features --features xz-sys
-        cargo clean -p xz -p xz-sys
-    - run: |
-        cargo test --no-default-features --features liblzma-sys
-        cargo clean -p xz -p liblzma-sys
+    # Join the commands of a step with `&&`. On Windows, GitHub's PowerShell steps only report the
+    # exit code of the last command, so a `cargo clean` on its own line hides a failed test.
+    - run: cargo test && cargo clean -p xz -p liblzma-sys
+    # xz builds xz-core as it is. xz-sys adds custom_allocator, which has some more unit tests.
+    - run: cargo test -p xz-core && cargo test -p xz-core --features custom_allocator && cargo clean -p xz-core
+    - run: cargo test -p xz-sys --features parallel && cargo clean -p xz-sys -p liblzma-sys
+    - run: cargo test --features parallel && cargo clean -p xz -p liblzma-sys
+    - run: cargo test --no-default-features --features xz-sys && cargo clean -p xz -p xz-sys
+    - run: cargo test --no-default-features --features liblzma-sys && cargo clean -p xz -p liblzma-sys
     # thin-lto and fat-lto feature required use clang as a linker, but linux default linker is gcc. so exclude thin-lto and fat-lto.
-    - run: |
-        cargo test --no-default-features --features liblzma-sys,parallel,static
-        cargo clean -p xz -p liblzma-sys
+    - run: cargo test --no-default-features --features liblzma-sys,parallel,static && cargo clean -p xz -p liblzma-sys
       if: ${{ startsWith(matrix.os, 'ubuntu') }}
-    - run: |
-        cargo test --test sys_equivalence
-        cargo clean -p xz -p liblzma-sys
-      if: ${{ !startsWith(matrix.os, 'ubuntu') }}
-    - run: |
-        cargo run --manifest-path systest/Cargo.toml --no-default-features --features xz-sys
-        cargo clean -p xz-sys
+    - run: cargo run --manifest-path systest/Cargo.toml --no-default-features --features xz-sys && cargo clean -p xz-sys
       if: matrix.static == 'yes'
 
 
@@ -100,6 +109,42 @@ jobs:
     - name: Install Rust
       run: rustup update stable && rustup default stable && rustup component add rustfmt
     - run: cargo fmt -- --check
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: true
+    - name: Install Rust
+      run: rustup update stable && rustup default stable && rustup component add clippy
+    # xz-core denies the soundness lints it used to hide behind `allow(clippy::all)`.
+    # Both feature combinations are checked because some code is gated on
+    # custom_allocator.
+    - run: |
+        cargo clippy -p xz-core --lib --all-targets
+        cargo clippy -p xz-core --lib --all-targets --features custom_allocator
+        cargo clippy -p xz-sys --lib --all-targets
+
+  fuzz-smoke:
+    name: Fuzz smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: true
+    - name: Install Rust
+      run: rustup update nightly --no-self-update && rustup default nightly
+    - uses: Swatinem/rust-cache@v2
+      with:
+        cache-targets: "false"
+        save-if: ${{ github.event_name != 'pull_request' }}
+    - name: Install cargo-fuzz
+      run: cargo install cargo-fuzz --version 0.13.2
+    - name: Run fuzz smoke targets
+      run: FUZZ_RUNS=4096 FUZZ_SANITIZER=address scripts/run_fuzz_smoke.sh
 
   upstream-c-tests:
     name: Upstream C xz tests with xz-sys

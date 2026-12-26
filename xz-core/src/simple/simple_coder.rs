@@ -1,8 +1,9 @@
+use crate::common::filter_chain::{CoderChain, FilterChain};
 use crate::types::*;
 
 unsafe fn copy_or_code(
     coder: *mut lzma_simple_coder,
-    allocator: *const lzma_allocator,
+    allocator: Allocator<'_>,
     input: *const u8,
     in_pos: *mut size_t,
     in_size: size_t,
@@ -11,30 +12,19 @@ unsafe fn copy_or_code(
     out_size: size_t,
     action: lzma_action,
 ) -> lzma_ret {
-    match (*coder).next.code {
-        None => {
-            lzma_bufcpy(input, in_pos, in_size, out, out_pos, out_size);
-            if (*coder).is_encoder && action == LZMA_FINISH && *in_pos == in_size {
-                (*coder).end_was_reached = true;
-            }
+    if (*coder).next.coder.is_none() {
+        lzma_bufcpy(input, in_pos, in_size, out, out_pos, out_size);
+        if (*coder).is_encoder && action == LZMA_FINISH && *in_pos == in_size {
+            (*coder).end_was_reached = true;
         }
-        Some(code) => {
-            let ret: lzma_ret = code(
-                (*coder).next.coder,
-                allocator,
-                input,
-                in_pos,
-                in_size,
-                out,
-                out_pos,
-                out_size,
-                action,
-            );
-            if ret == LZMA_STREAM_END {
-                (*coder).end_was_reached = true;
-            } else if ret != LZMA_OK {
-                return ret;
-            }
+    } else {
+        let ret: lzma_ret = (*coder).next.code(
+            allocator, input, in_pos, in_size, out, out_pos, out_size, action,
+        );
+        if ret == LZMA_STREAM_END {
+            (*coder).end_was_reached = true;
+        } else if ret != LZMA_OK {
+            return ret;
         }
     }
     LZMA_OK
@@ -51,8 +41,8 @@ unsafe fn call_filter(coder: *mut lzma_simple_coder, buffer: &mut [u8]) -> size_
     filtered
 }
 unsafe fn simple_code(
-    coder_ptr: *mut c_void,
-    allocator: *const lzma_allocator,
+    coder: &mut lzma_simple_coder,
+    allocator: Allocator<'_>,
     input: *const u8,
     in_pos: *mut size_t,
     in_size: size_t,
@@ -61,13 +51,12 @@ unsafe fn simple_code(
     out_size: size_t,
     action: lzma_action,
 ) -> lzma_ret {
-    let coder: &mut lzma_simple_coder = &mut *(coder_ptr as *mut lzma_simple_coder);
     if action == LZMA_SYNC_FLUSH {
         return LZMA_OPTIONS_ERROR;
     }
     if coder.pos < coder.filtered {
         lzma_bufcpy(
-            ::core::ptr::addr_of_mut!(coder.buffer) as *mut u8,
+            coder.buffer,
             ::core::ptr::addr_of_mut!(coder.pos),
             coder.filtered,
             out,
@@ -88,9 +77,8 @@ unsafe fn simple_code(
         let out_start: size_t = *out_pos;
         if buf_avail > 0 {
             core::ptr::copy_nonoverlapping(
-                (::core::ptr::addr_of_mut!(coder.buffer) as *mut u8).offset(coder.pos as isize)
-                    as *const u8,
-                out.offset(*out_pos as isize) as *mut u8,
+                coder.buffer.add(coder.pos) as *const u8,
+                out.add(*out_pos) as *mut u8,
                 buf_avail,
             );
         }
@@ -118,16 +106,15 @@ unsafe fn simple_code(
         } else if unfiltered > 0 {
             *out_pos -= unfiltered;
             core::ptr::copy_nonoverlapping(
-                out.offset(*out_pos as isize) as *const u8,
-                ::core::ptr::addr_of_mut!(coder.buffer) as *mut u8,
+                out.add(*out_pos) as *const u8,
+                coder.buffer,
                 unfiltered,
             );
         }
     } else if coder.pos > 0 {
         core::ptr::copy(
-            (::core::ptr::addr_of_mut!(coder.buffer) as *mut u8).offset(coder.pos as isize)
-                as *const u8,
-            ::core::ptr::addr_of_mut!(coder.buffer) as *mut u8,
+            coder.buffer.add(coder.pos) as *const u8,
+            coder.buffer,
             buf_avail,
         );
         coder.size -= coder.pos;
@@ -140,7 +127,7 @@ unsafe fn simple_code(
             input,
             in_pos,
             in_size,
-            ::core::ptr::addr_of_mut!(coder.buffer) as *mut u8,
+            coder.buffer,
             ::core::ptr::addr_of_mut!(coder.size),
             coder.allocated,
             action,
@@ -150,16 +137,13 @@ unsafe fn simple_code(
         }
         coder.filtered = call_filter(
             coder as *mut lzma_simple_coder,
-            core::slice::from_raw_parts_mut(
-                ::core::ptr::addr_of_mut!(coder.buffer) as *mut u8,
-                coder.size,
-            ),
+            core::slice::from_raw_parts_mut(coder.buffer, coder.size),
         );
         if coder.end_was_reached {
             coder.filtered = coder.size;
         }
         lzma_bufcpy(
-            ::core::ptr::addr_of_mut!(coder.buffer) as *mut u8,
+            coder.buffer,
             ::core::ptr::addr_of_mut!(coder.pos),
             coder.filtered,
             out,
@@ -172,98 +156,60 @@ unsafe fn simple_code(
     }
     LZMA_OK
 }
-unsafe fn simple_coder_end(coder_ptr: *mut c_void, allocator: *const lzma_allocator) {
-    let coder: *mut lzma_simple_coder = coder_ptr as *mut lzma_simple_coder;
-    lzma_next_end(::core::ptr::addr_of_mut!((*coder).next), allocator);
-    crate::alloc::internal_free_untyped_bytes((*coder).simple, allocator);
-    crate::alloc::internal_free_array(
-        coder as *mut u8,
-        core::mem::size_of::<lzma_simple_coder>() + (*coder).allocated,
-        allocator,
-    );
+unsafe fn simple_coder_end(coder: &mut lzma_simple_coder, allocator: Allocator<'_>) {
+    lzma_next_end(::core::ptr::addr_of_mut!(coder.next), allocator);
+    crate::alloc::internal_free_untyped_bytes(coder.simple, allocator);
+    crate::alloc::internal_free_array(coder.buffer, coder.allocated, allocator);
 }
 unsafe fn simple_coder_update(
-    coder_ptr: *mut c_void,
-    allocator: *const lzma_allocator,
-    _filters_null: *const lzma_filter,
-    reversed_filters: *const lzma_filter,
+    coder: &mut lzma_simple_coder,
+    allocator: Allocator<'_>,
+    _filters_null: FilterChain<'_>,
+    reversed_filters: FilterChain<'_>,
 ) -> lzma_ret {
-    let coder: *mut lzma_simple_coder = coder_ptr as *mut lzma_simple_coder;
     lzma_next_filter_update(
-        ::core::ptr::addr_of_mut!((*coder).next),
+        ::core::ptr::addr_of_mut!(coder.next),
         allocator,
-        reversed_filters.offset(1),
+        reversed_filters.rest(),
     )
 }
 pub(crate) unsafe fn lzma_simple_coder_init(
     next: *mut lzma_next_coder,
-    allocator: *const lzma_allocator,
-    filters: *const lzma_filter_info,
+    allocator: Allocator<'_>,
+    filters: CoderChain<'_>,
     filter: lzma_simple_filter_function,
     simple_size: size_t,
     unfiltered_max: size_t,
     alignment: u32,
     is_encoder: bool,
 ) -> lzma_ret {
-    let mut coder: *mut lzma_simple_coder = (*next).coder as *mut lzma_simple_coder;
+    let mut coder: *mut lzma_simple_coder = (*next).coder_as::<lzma_simple_coder>();
     if coder.is_null() {
-        coder = crate::alloc::internal_alloc_array::<u8>(
-            core::mem::size_of::<lzma_simple_coder>() + 2 * unfiltered_max,
-            allocator,
-        ) as *mut lzma_simple_coder;
+        coder = crate::alloc::internal_alloc_object::<lzma_simple_coder>(allocator);
         if coder.is_null() {
             return LZMA_MEM_ERROR;
         }
-        (*next).coder = coder as *mut c_void;
-        (*next).code = Some(
-            simple_code
-                as unsafe fn(
-                    *mut c_void,
-                    *const lzma_allocator,
-                    *const u8,
-                    *mut size_t,
-                    size_t,
-                    *mut u8,
-                    *mut size_t,
-                    size_t,
-                    lzma_action,
-                ) -> lzma_ret,
-        );
-        (*next).end = Some(simple_coder_end as unsafe fn(*mut c_void, *const lzma_allocator) -> ());
-        (*next).update = Some(
-            simple_coder_update
-                as unsafe fn(
-                    *mut c_void,
-                    *const lzma_allocator,
-                    *const lzma_filter,
-                    *const lzma_filter,
-                ) -> lzma_ret,
-        );
-        (*coder).next = lzma_next_coder_s {
-            coder: core::ptr::null_mut(),
-            id: LZMA_VLI_UNKNOWN,
-            init: 0,
-            code: None,
-            end: None,
-            get_progress: None,
-            get_check: None,
-            memconfig: None,
-            update: None,
-            set_out_limit: None,
-        };
-        (*coder).filter = filter;
         (*coder).allocated = 2 * unfiltered_max;
+        (*coder).buffer = crate::alloc::internal_alloc_array::<u8>((*coder).allocated, allocator);
+        if (*coder).buffer.is_null() {
+            crate::alloc::internal_free(coder, allocator);
+            return LZMA_MEM_ERROR;
+        }
+        (*coder).simple = core::ptr::null_mut();
         if simple_size > 0 {
             (*coder).simple = crate::alloc::internal_alloc_untyped_bytes(simple_size, allocator);
             if (*coder).simple.is_null() {
+                crate::alloc::internal_free_array((*coder).buffer, (*coder).allocated, allocator);
+                crate::alloc::internal_free(coder, allocator);
                 return LZMA_MEM_ERROR;
             }
-        } else {
-            (*coder).simple = core::ptr::null_mut();
         }
+        (*next).set_coder(coder);
+        (*coder).next = LZMA_NEXT_CODER_INIT;
+        (*coder).filter = filter;
     }
-    if !(*filters).options.is_null() {
-        let simple: *const lzma_options_bcj = (*filters).options as *const lzma_options_bcj;
+    if !filters.first().options.is_null() {
+        let simple: *const lzma_options_bcj = filters.first().options as *const lzma_options_bcj;
         (*coder).now_pos = (*simple).start_offset;
         if (*coder).now_pos & (alignment - 1) != 0 {
             return LZMA_OPTIONS_ERROR;
@@ -279,6 +225,37 @@ pub(crate) unsafe fn lzma_simple_coder_init(
     lzma_next_filter_init(
         ::core::ptr::addr_of_mut!((*coder).next),
         allocator,
-        filters.offset(1),
+        filters.rest(),
     )
+}
+impl NextCoder for lzma_simple_coder {
+    unsafe fn code(
+        &mut self,
+        allocator: Allocator<'_>,
+        input: *const u8,
+        in_pos: *mut size_t,
+        in_size: size_t,
+        out: *mut u8,
+        out_pos: *mut size_t,
+        out_size: size_t,
+        action: lzma_action,
+    ) -> lzma_ret {
+        simple_code(
+            self, allocator, input, in_pos, in_size, out, out_pos, out_size, action,
+        )
+    }
+    unsafe fn end(&mut self, allocator: Allocator<'_>) {
+        simple_coder_end(self, allocator)
+    }
+    fn can_update(&self) -> bool {
+        true
+    }
+    unsafe fn update(
+        &mut self,
+        allocator: Allocator<'_>,
+        filters: FilterChain<'_>,
+        reversed_filters: FilterChain<'_>,
+    ) -> lzma_ret {
+        simple_coder_update(self, allocator, filters, reversed_filters)
+    }
 }

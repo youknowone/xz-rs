@@ -1,3 +1,4 @@
+use crate::common::filter_chain::CoderChain;
 use crate::types::*;
 fn arm64_code_impl(now_pos: u32, is_encoder: bool, buffer: &mut [u8]) -> size_t {
     let size = buffer.len() & !3;
@@ -52,8 +53,8 @@ unsafe fn arm64_code(
 }
 unsafe fn arm64_coder_init(
     next: *mut lzma_next_coder,
-    allocator: *const lzma_allocator,
-    filters: *const lzma_filter_info,
+    allocator: Allocator<'_>,
+    filters: CoderChain<'_>,
     is_encoder: bool,
 ) -> lzma_ret {
     lzma_simple_coder_init(
@@ -69,8 +70,8 @@ unsafe fn arm64_coder_init(
 }
 pub(crate) unsafe fn lzma_simple_arm64_encoder_init(
     next: *mut lzma_next_coder,
-    allocator: *const lzma_allocator,
-    filters: *const lzma_filter_info,
+    allocator: Allocator<'_>,
+    filters: CoderChain<'_>,
 ) -> lzma_ret {
     arm64_coder_init(next, allocator, filters, true)
 }
@@ -87,8 +88,8 @@ pub unsafe fn lzma_bcj_arm64_encode(mut start_offset: u32, buf: *mut u8, size: s
 }
 pub(crate) unsafe fn lzma_simple_arm64_decoder_init(
     next: *mut lzma_next_coder,
-    allocator: *const lzma_allocator,
-    filters: *const lzma_filter_info,
+    allocator: Allocator<'_>,
+    filters: CoderChain<'_>,
 ) -> lzma_ret {
     arm64_coder_init(next, allocator, filters, false)
 }

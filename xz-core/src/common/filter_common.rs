@@ -1,4 +1,6 @@
+use crate::common::filter_chain::{CoderChain, FilterChain};
 use crate::types::*;
+use core::ptr::NonNull;
 #[derive(Copy, Clone)]
 #[repr(C)]
 pub struct filter_features {
@@ -116,10 +118,7 @@ fn filter_options_size(id: lzma_vli) -> Option<size_t> {
     None
 }
 
-pub(crate) unsafe fn lzma_filter_options_free(
-    filter: lzma_filter,
-    allocator: *const lzma_allocator,
-) {
+pub(crate) unsafe fn lzma_filter_options_free(filter: lzma_filter, allocator: Allocator<'_>) {
     if filter.options.is_null() {
         return;
     }
@@ -133,13 +132,11 @@ pub(crate) unsafe fn lzma_filter_options_free(
 }
 
 pub unsafe fn lzma_filters_copy(
-    src: *const lzma_filter,
-    real_dest: *mut lzma_filter,
-    allocator: *const lzma_allocator,
+    src: FilterChain<'_>,
+    real_dest: NonNull<lzma_filter>,
+    allocator: Allocator<'_>,
 ) -> lzma_ret {
-    if src.is_null() || real_dest.is_null() {
-        return LZMA_PROG_ERROR;
-    }
+    let src = src.as_ptr();
     let mut dest: [lzma_filter; 5] = [lzma_filter {
         id: 0,
         options: core::ptr::null_mut(),
@@ -148,20 +145,20 @@ pub unsafe fn lzma_filters_copy(
     let mut i: size_t = 0;
     i = 0;
     's_15: loop {
-        if (*src.offset(i as isize)).id == LZMA_VLI_UNKNOWN {
+        if (*src.add(i)).id == LZMA_VLI_UNKNOWN {
             break;
         }
         if i == LZMA_FILTERS_MAX as size_t {
             ret = LZMA_OPTIONS_ERROR;
             break 's_15;
         } else {
-            dest[i as usize].id = (*src.offset(i as isize)).id;
-            if (*src.offset(i as isize)).options.is_null() {
+            dest[i as usize].id = (*src.add(i)).id;
+            if (*src.add(i)).options.is_null() {
                 dest[i as usize].options = core::ptr::null_mut();
             } else {
                 let mut j: size_t = 0;
                 j = 0;
-                while (*src.offset(i as isize)).id != FEATURES[j as usize].id {
+                while (*src.add(i)).id != FEATURES[j as usize].id {
                     if FEATURES[j as usize].id == LZMA_VLI_UNKNOWN {
                         ret = LZMA_OPTIONS_ERROR;
                         break 's_15;
@@ -178,7 +175,7 @@ pub unsafe fn lzma_filters_copy(
                     break 's_15;
                 } else {
                     core::ptr::copy_nonoverlapping(
-                        (*src.offset(i as isize)).options as *const u8,
+                        (*src.add(i)).options as *const u8,
                         dest[i as usize].options as *mut u8,
                         FEATURES[j as usize].options_size,
                     );
@@ -198,28 +195,30 @@ pub unsafe fn lzma_filters_copy(
     dest[i as usize].options = core::ptr::null_mut();
     core::ptr::copy_nonoverlapping(
         ::core::ptr::addr_of_mut!(dest) as *const u8,
-        real_dest as *mut u8,
+        real_dest.as_ptr() as *mut u8,
         (i + 1) * core::mem::size_of::<lzma_filter>(),
     );
     LZMA_OK
 }
-pub unsafe fn lzma_filters_free(filters: *mut lzma_filter, allocator: *const lzma_allocator) {
-    if filters.is_null() {
-        return;
-    }
+/// # Safety
+/// `filters` must hold a chain that `LZMA_VLI_UNKNOWN` ends, and every `options` own
+/// an allocation from `allocator`.
+pub unsafe fn lzma_filters_free(filters: NonNull<lzma_filter>, allocator: Allocator<'_>) {
+    let filters = filters.as_ptr();
     let mut i: size_t = 0;
-    while (*filters.offset(i as isize)).id != LZMA_VLI_UNKNOWN {
+    while (*filters.add(i)).id != LZMA_VLI_UNKNOWN {
         if i == LZMA_FILTERS_MAX as size_t {
             break;
         }
-        lzma_filter_options_free(*filters.offset(i as isize), allocator);
-        (*filters.offset(i as isize)).options = core::ptr::null_mut();
-        (*filters.offset(i as isize)).id = LZMA_VLI_UNKNOWN;
+        lzma_filter_options_free(*filters.add(i), allocator);
+        (*filters.add(i)).options = core::ptr::null_mut();
+        (*filters.add(i)).id = LZMA_VLI_UNKNOWN;
         i += 1;
     }
 }
-pub unsafe fn lzma_validate_chain(filters: *const lzma_filter, count: *mut size_t) -> lzma_ret {
-    if filters.is_null() || (*filters).id == LZMA_VLI_UNKNOWN {
+pub unsafe fn lzma_validate_chain(filters: FilterChain<'_>, count: &mut size_t) -> lzma_ret {
+    let filters = filters.as_ptr();
+    if (*filters).id == LZMA_VLI_UNKNOWN {
         return LZMA_PROG_ERROR;
     }
     let mut changes_size_count: size_t = 0;
@@ -229,21 +228,21 @@ pub unsafe fn lzma_validate_chain(filters: *const lzma_filter, count: *mut size_
     loop {
         let mut j: size_t = 0;
         j = 0;
-        while (*filters.offset(i as isize)).id != FEATURES[j as usize].id {
+        while (*filters.add(i)).id != FEATURES[j as usize].id {
             if FEATURES[j as usize].id == LZMA_VLI_UNKNOWN {
                 return LZMA_OPTIONS_ERROR;
             }
             j += 1;
         }
-        if !non_last_ok {
-            return LZMA_OPTIONS_ERROR;
-        }
         non_last_ok = FEATURES[j as usize].non_last_ok;
         last_ok = FEATURES[j as usize].last_ok;
         changes_size_count += FEATURES[j as usize].changes_size as size_t;
         i += 1;
-        if (*filters.offset(i as isize)).id == LZMA_VLI_UNKNOWN {
+        if (*filters.add(i)).id == LZMA_VLI_UNKNOWN {
             break;
+        }
+        if !non_last_ok {
+            return LZMA_OPTIONS_ERROR;
         }
     }
     if i > LZMA_FILTERS_MAX as size_t || !last_ok || changes_size_count > 3 {
@@ -254,16 +253,17 @@ pub unsafe fn lzma_validate_chain(filters: *const lzma_filter, count: *mut size_
 }
 pub unsafe fn lzma_raw_coder_init(
     next: *mut lzma_next_coder,
-    allocator: *const lzma_allocator,
-    options: *const lzma_filter,
+    allocator: Allocator<'_>,
+    options: FilterChain<'_>,
     coder_find: unsafe fn(lzma_vli) -> *const lzma_filter_coder,
     is_encoder: bool,
 ) -> lzma_ret {
     let mut count: size_t = 0;
-    let ret: lzma_ret = lzma_validate_chain(options, ::core::ptr::addr_of_mut!(count));
+    let ret: lzma_ret = lzma_validate_chain(options, &mut count);
     if ret != LZMA_OK {
         return ret;
     }
+    let options = options.as_ptr();
     let mut filters: [lzma_filter_info; 5] = [lzma_filter_info_s {
         id: 0,
         init: None,
@@ -274,26 +274,26 @@ pub unsafe fn lzma_raw_coder_init(
         while i < count {
             let j: size_t = count - i - 1;
             let fc: *const lzma_filter_coder =
-                coder_find((*options.offset(i as isize)).id) as *const lzma_filter_coder;
+                coder_find((*options.add(i)).id) as *const lzma_filter_coder;
             if fc.is_null() || (*fc).init.is_none() {
                 return LZMA_OPTIONS_ERROR;
             }
-            filters[j as usize].id = (*options.offset(i as isize)).id;
+            filters[j as usize].id = (*options.add(i)).id;
             filters[j as usize].init = (*fc).init;
-            filters[j as usize].options = (*options.offset(i as isize)).options;
+            filters[j as usize].options = (*options.add(i)).options;
             i += 1;
         }
     } else {
         let mut i_0: size_t = 0;
         while i_0 < count {
             let fc_0: *const lzma_filter_coder =
-                coder_find((*options.offset(i_0 as isize)).id) as *const lzma_filter_coder;
+                coder_find((*options.add(i_0)).id) as *const lzma_filter_coder;
             if fc_0.is_null() || (*fc_0).init.is_none() {
                 return LZMA_OPTIONS_ERROR;
             }
-            filters[i_0 as usize].id = (*options.offset(i_0 as isize)).id;
+            filters[i_0 as usize].id = (*options.add(i_0)).id;
             filters[i_0 as usize].init = (*fc_0).init;
-            filters[i_0 as usize].options = (*options.offset(i_0 as isize)).options;
+            filters[i_0 as usize].options = (*options.add(i_0)).options;
             i_0 += 1;
         }
     }
@@ -302,7 +302,7 @@ pub unsafe fn lzma_raw_coder_init(
     let ret: lzma_ret = lzma_next_filter_init(
         next,
         allocator,
-        ::core::ptr::addr_of_mut!(filters) as *mut lzma_filter_info,
+        CoderChain::from_ptr(NonNull::from(&filters).cast()),
     );
     if ret != LZMA_OK {
         lzma_next_end(next, allocator);
@@ -311,22 +311,23 @@ pub unsafe fn lzma_raw_coder_init(
 }
 pub unsafe fn lzma_raw_coder_memusage(
     coder_find: unsafe fn(lzma_vli) -> *const lzma_filter_coder,
-    filters: *const lzma_filter,
+    filters: FilterChain<'_>,
 ) -> u64 {
     let mut tmp: size_t = 0;
-    if lzma_validate_chain(filters, ::core::ptr::addr_of_mut!(tmp)) != LZMA_OK {
+    if lzma_validate_chain(filters, &mut tmp) != LZMA_OK {
         return UINT64_MAX;
     }
+    let filters = filters.as_ptr();
     let mut total: u64 = 0;
     let mut i: size_t = 0;
     loop {
         let fc: *const lzma_filter_coder =
-            coder_find((*filters.offset(i as isize)).id) as *const lzma_filter_coder;
+            coder_find((*filters.add(i)).id) as *const lzma_filter_coder;
         if fc.is_null() {
             return UINT64_MAX;
         }
         if let Some(memusage) = (*fc).memusage {
-            let usage: u64 = memusage((*filters.offset(i as isize)).options) as u64;
+            let usage: u64 = memusage((*filters.add(i)).options) as u64;
             if usage == UINT64_MAX {
                 return UINT64_MAX;
             }
@@ -335,7 +336,7 @@ pub unsafe fn lzma_raw_coder_memusage(
             total += 1024;
         }
         i += 1;
-        if (*filters.offset(i as isize)).id == LZMA_VLI_UNKNOWN {
+        if (*filters.add(i)).id == LZMA_VLI_UNKNOWN {
             break;
         }
     }

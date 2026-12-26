@@ -59,7 +59,7 @@ fn parse_feature_table(cargo_toml: &str) -> BTreeMap<String, Vec<String>> {
 
 #[test]
 fn rs_sys_avoids_literal_lzma_const_defs() {
-    let src = include_str!("../xz-sys/src/lib.rs");
+    let src = include_str!("../src/lib.rs");
     let mut stmt = String::new();
     let mut start_line = 0usize;
     let mut in_const = false;
@@ -90,7 +90,7 @@ fn rs_sys_avoids_literal_lzma_const_defs() {
 
 #[test]
 fn rs_sys_uses_libc_size_t() {
-    let src = include_str!("../xz-sys/src/lib.rs");
+    let src = include_str!("../src/lib.rs");
     assert!(
         src.contains("use libc::size_t;"),
         "xz-sys must import libc::size_t directly"
@@ -103,7 +103,7 @@ fn rs_sys_uses_libc_size_t() {
 
 #[test]
 fn rs_sys_exports_required_public_wrappers() {
-    let src = include_str!("../xz-sys/src/lib.rs");
+    let src = include_str!("../src/lib.rs");
 
     for name in [
         "lzma_alloc",
@@ -125,12 +125,17 @@ fn rs_sys_exports_required_public_wrappers() {
 
 #[test]
 fn xz_sys_keeps_liblzma_sys_compatible_features() {
-    let rs_sys_features = parse_feature_table(include_str!("../xz-sys/Cargo.toml"));
+    let rs_sys_features = parse_feature_table(include_str!("../Cargo.toml"));
     // Keep this list aligned with liblzma-sys 0.4.6 so xz-sys remains a
-    // drop-in feature-compatible replacement for consumers.
+    // drop-in feature-compatible replacement for consumers. `extra-safety`
+    // is the one addition: it has no liblzma-sys counterpart.
     let expected = BTreeMap::from([
         ("bindgen".to_string(), Vec::new()),
         ("default".to_string(), vec!["bindgen".to_string()]),
+        (
+            "extra-safety".to_string(),
+            vec!["xz-core/extra-safety".to_string()],
+        ),
         ("fat-lto".to_string(), Vec::new()),
         ("parallel".to_string(), Vec::new()),
         ("static".to_string(), Vec::new()),
@@ -334,10 +339,15 @@ fn api_constant_types_match_c_backend() {
         LZMA_BLOCK_HEADER_SIZE_MAX,
     );
 
+    // C enums are signed on MSVC. liblzma-sys follows that for its other enums, but declares this
+    // one as c_uint on every target, so compare with the type of another enum there.
+    #[cfg(not(target_env = "msvc"))]
     assert_same_type(
         liblzma_sys::lzma_delta_type_LZMA_DELTA_TYPE_BYTE,
         xz_sys::LZMA_DELTA_TYPE_BYTE,
     );
+    #[cfg(target_env = "msvc")]
+    assert_same_type(liblzma_sys::LZMA_OK, xz_sys::LZMA_DELTA_TYPE_BYTE);
 }
 
 #[test]
@@ -497,10 +507,7 @@ fn api_functions_are_exported() {
         lzma_stream_buffer_decode,
         lzma_stream_buffer_encode,
         lzma_stream_decoder,
-        lzma_stream_decoder_mt,
         lzma_stream_encoder,
-        lzma_stream_encoder_mt,
-        lzma_stream_encoder_mt_memusage,
         lzma_stream_flags_compare,
         lzma_stream_footer_decode,
         lzma_stream_footer_encode,
@@ -511,6 +518,15 @@ fn api_functions_are_exported() {
         lzma_vli_decode,
         lzma_vli_encode,
         lzma_vli_size,
+    );
+
+    // The multithreaded entry points exist only when xz-sys is built with the
+    // parallel feature, so they are compared in a separate invocation.
+    #[cfg(feature = "parallel")]
+    assert_fn_exported!(
+        lzma_stream_decoder_mt,
+        lzma_stream_encoder_mt,
+        lzma_stream_encoder_mt_memusage,
     );
 }
 
@@ -531,6 +547,40 @@ macro_rules! encode_easy_impl {
         );
         out.truncate(out_pos);
         (ret as u32, out)
+    }};
+}
+
+macro_rules! encode_match_finder_impl {
+    ($sys:ident, $input:expr, $mf:expr, $preset:expr) => {{
+        let mut options: $sys::lzma_options_lzma = mem::zeroed();
+        assert_eq!($sys::lzma_lzma_preset(&mut options, $preset) as u32, 0);
+        options.dict_size = 1 << 16;
+        options.mf = $mf;
+        let filters = [
+            $sys::lzma_filter {
+                id: $sys::LZMA_FILTER_LZMA2 as _,
+                options: ptr::from_mut(&mut options).cast(),
+            },
+            $sys::lzma_filter {
+                id: $sys::LZMA_VLI_UNKNOWN as _,
+                options: ptr::null_mut(),
+            },
+        ];
+        let mut out = vec![0u8; $sys::lzma_stream_buffer_bound($input.len())];
+        let mut out_pos: usize = 0;
+        let ret = $sys::lzma_stream_buffer_encode(
+            filters.as_ptr().cast_mut(),
+            $sys::LZMA_CHECK_CRC32,
+            ptr::null(),
+            $input.as_ptr(),
+            $input.len(),
+            out.as_mut_ptr(),
+            &mut out_pos,
+            out.len(),
+        );
+        assert_eq!(ret as u32, $sys::LZMA_OK as u32);
+        out.truncate(out_pos);
+        out
     }};
 }
 
@@ -623,6 +673,36 @@ fn deterministic_payload(case: usize) -> Vec<u8> {
     out
 }
 
+// The presets use HC4 and BT4 only.
+#[test]
+fn every_match_finder_encodes_like_c() {
+    // Few distinct bytes, so that there are matches to find.
+    let input: Vec<u8> = (5..11)
+        .flat_map(deterministic_payload)
+        .map(|byte| byte & 3)
+        .collect();
+    macro_rules! compare {
+        ($($mf:ident),+) => {$(
+            for preset in [1, 6] {
+                let (c, rs) = unsafe {
+                    (
+                        encode_match_finder_impl!(liblzma_sys, input, liblzma_sys::$mf, preset),
+                        encode_match_finder_impl!(xz_sys, input, xz_sys::$mf, preset),
+                    )
+                };
+                assert!(c == rs, "{} preset {preset}", stringify!($mf));
+            }
+        )+};
+    }
+    compare!(
+        LZMA_MF_HC3,
+        LZMA_MF_HC4,
+        LZMA_MF_BT2,
+        LZMA_MF_BT3,
+        LZMA_MF_BT4
+    );
+}
+
 #[test]
 fn differential_roundtrip_across_backends() {
     for case in 0..128usize {
@@ -676,8 +756,8 @@ fn differential_roundtrip_across_backends() {
 
 #[test]
 fn differential_error_codes_on_invalid_corpus() {
-    let files_dir = Path::new("vendor/xz/tests/files");
-    for entry in fs::read_dir(files_dir).expect("read xz test corpus directory") {
+    let files_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../vendor/xz/tests/files");
+    for entry in fs::read_dir(&files_dir).expect("read xz test corpus directory") {
         let path = entry.expect("dir entry").path();
         if path.extension().and_then(|s| s.to_str()) != Some("xz") {
             continue;

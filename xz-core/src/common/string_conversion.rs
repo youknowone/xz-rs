@@ -1,5 +1,9 @@
+use crate::common::filter_chain::FilterChain;
 use crate::common::filter_common::{lzma_filter_options_free, lzma_validate_chain};
 use crate::types::*;
+use core::ffi::CStr;
+use core::mem::MaybeUninit;
+use core::ptr::NonNull;
 #[derive(Copy, Clone)]
 #[repr(C)]
 pub struct filter_codec_def {
@@ -77,7 +81,7 @@ pub const LZMA_PB_MIN: u32 = 0;
 pub const LZMA_PRESET_DEFAULT: c_uint = 6;
 pub const STR_ALLOC_SIZE: u32 = 800;
 #[cfg(feature = "custom_allocator")]
-unsafe fn str_init(str: *mut lzma_str, allocator: *const lzma_allocator) -> lzma_ret {
+unsafe fn str_init(str: *mut lzma_str, allocator: Allocator<'_>) -> lzma_ret {
     (*str).buf = lzma_alloc(STR_ALLOC_SIZE as size_t, allocator) as *mut c_char;
     if (*str).buf.is_null() {
         return LZMA_MEM_ERROR;
@@ -86,7 +90,7 @@ unsafe fn str_init(str: *mut lzma_str, allocator: *const lzma_allocator) -> lzma
     LZMA_OK
 }
 #[cfg(feature = "custom_allocator")]
-unsafe fn str_free(str: *mut lzma_str, allocator: *const lzma_allocator) {
+unsafe fn str_free(str: *mut lzma_str, allocator: Allocator<'_>) {
     lzma_free((*str).buf as *mut c_void, allocator);
 }
 unsafe fn str_is_full(str: *const lzma_str) -> bool {
@@ -96,14 +100,14 @@ unsafe fn str_is_full(str: *const lzma_str) -> bool {
 unsafe fn str_finish(
     dest: *mut *mut c_char,
     str: *mut lzma_str,
-    allocator: *const lzma_allocator,
+    allocator: Allocator<'_>,
 ) -> lzma_ret {
     if str_is_full(str) {
         lzma_free((*str).buf as *mut c_void, allocator);
         *dest = core::ptr::null_mut();
         return LZMA_PROG_ERROR;
     }
-    *(*str).buf.offset((*str).pos as isize) = '\0' as i32 as c_char;
+    *(*str).buf.add((*str).pos) = '\0' as i32 as c_char;
     *dest = (*str).buf;
     LZMA_OK
 }
@@ -113,7 +117,7 @@ unsafe fn str_append_str(str: *mut lzma_str, s: *const c_char) {
     let copy_size: size_t = if len < limit { len } else { limit };
     core::ptr::copy_nonoverlapping(
         s as *const u8,
-        (*str).buf.offset((*str).pos as isize) as *mut u8,
+        (*str).buf.add((*str).pos) as *mut u8,
         copy_size,
     );
     (*str).pos += copy_size;
@@ -147,7 +151,7 @@ unsafe fn str_append_u32(str: *mut lzma_str, mut v: u32, use_byte_suffix: bool) 
         }
         str_append_str(
             str,
-            (::core::ptr::addr_of_mut!(buf) as *mut c_char).offset(pos as isize),
+            (::core::ptr::addr_of_mut!(buf) as *mut c_char).add(pos),
         );
         str_append_str(str, SUFFIXES[suf as usize].as_ptr());
     };
@@ -251,7 +255,7 @@ unsafe fn set_lzma12_preset(
         return errmsg;
     }
     let opts: *mut lzma_options_lzma = filter_options as *mut lzma_options_lzma;
-    if lzma_lzma_preset(opts, preset) != 0 {
+    if lzma_lzma_preset(c_mut(opts), preset) != 0 {
         return crate::c_str!("Unsupported preset");
     }
     core::ptr::null()
@@ -296,22 +300,111 @@ static lzma12_mf_map: [name_value_map; 6] = [
         value: 0,
     },
 ];
-static mut lzma12_optmap: [option_map; 9] = [option_map {
-    name: [0; 12],
-    option_type: 0,
-    flags: 0,
-    offset: 0,
-    u: option_value {
-        map: core::ptr::null(),
+static mut lzma12_optmap: [option_map; 9] = [
+    option_map {
+        name: c_chars(*b"preset\0\0\0\0\0\0"),
+        option_type: OPTMAP_TYPE_LZMA_PRESET,
+        flags: 0,
+        offset: 0,
+        u: option_value {
+            map: core::ptr::null(),
+        },
     },
-}; 9];
+    option_map {
+        name: c_chars(*b"dict\0\0\0\0\0\0\0\0"),
+        option_type: 0,
+        flags: OPTMAP_USE_BYTE_SUFFIX,
+        offset: core::mem::offset_of!(lzma_options_lzma, dict_size) as u16,
+        u: option_value {
+            range: option_value_range {
+                min: LZMA_DICT_SIZE_MIN as u32,
+                max: (1u32 << 30).wrapping_add(1 << 29),
+            },
+        },
+    },
+    option_map {
+        name: c_chars(*b"lc\0\0\0\0\0\0\0\0\0\0"),
+        option_type: 0,
+        flags: 0,
+        offset: core::mem::offset_of!(lzma_options_lzma, lc) as u16,
+        u: option_value {
+            range: option_value_range {
+                min: LZMA_LCLP_MIN,
+                max: LZMA_LCLP_MAX,
+            },
+        },
+    },
+    option_map {
+        name: c_chars(*b"lp\0\0\0\0\0\0\0\0\0\0"),
+        option_type: 0,
+        flags: 0,
+        offset: core::mem::offset_of!(lzma_options_lzma, lp) as u16,
+        u: option_value {
+            range: option_value_range {
+                min: LZMA_LCLP_MIN,
+                max: LZMA_LCLP_MAX,
+            },
+        },
+    },
+    option_map {
+        name: c_chars(*b"pb\0\0\0\0\0\0\0\0\0\0"),
+        option_type: 0,
+        flags: 0,
+        offset: core::mem::offset_of!(lzma_options_lzma, pb) as u16,
+        u: option_value {
+            range: option_value_range {
+                min: LZMA_PB_MIN,
+                max: LZMA_PB_MAX,
+            },
+        },
+    },
+    option_map {
+        name: c_chars(*b"mode\0\0\0\0\0\0\0\0"),
+        option_type: OPTMAP_TYPE_LZMA_MODE,
+        flags: OPTMAP_USE_NAME_VALUE_MAP,
+        offset: core::mem::offset_of!(lzma_options_lzma, mode) as u16,
+        u: option_value {
+            map: ::core::ptr::addr_of!(lzma12_mode_map) as *const name_value_map,
+        },
+    },
+    option_map {
+        name: c_chars(*b"nice\0\0\0\0\0\0\0\0"),
+        option_type: 0,
+        flags: 0,
+        offset: core::mem::offset_of!(lzma_options_lzma, nice_len) as u16,
+        u: option_value {
+            range: option_value_range { min: 2, max: 273 },
+        },
+    },
+    option_map {
+        name: c_chars(*b"mf\0\0\0\0\0\0\0\0\0\0"),
+        option_type: OPTMAP_TYPE_LZMA_MATCH_FINDER,
+        flags: OPTMAP_USE_NAME_VALUE_MAP,
+        offset: core::mem::offset_of!(lzma_options_lzma, mf) as u16,
+        u: option_value {
+            map: ::core::ptr::addr_of!(lzma12_mf_map) as *const name_value_map,
+        },
+    },
+    option_map {
+        name: c_chars(*b"depth\0\0\0\0\0\0\0"),
+        option_type: 0,
+        flags: 0,
+        offset: core::mem::offset_of!(lzma_options_lzma, depth) as u16,
+        u: option_value {
+            range: option_value_range {
+                min: 0,
+                max: UINT32_MAX,
+            },
+        },
+    },
+];
 unsafe fn parse_lzma12(
     str: *mut *const c_char,
     str_end: *const c_char,
     filter_options: *mut c_void,
 ) -> *const c_char {
     let opts: *mut lzma_options_lzma = filter_options as *mut lzma_options_lzma;
-    let _preset_ret: bool = lzma_lzma_preset(opts, LZMA_PRESET_DEFAULT as u32) != 0;
+    let _preset_ret: bool = lzma_lzma_preset(c_mut(opts), LZMA_PRESET_DEFAULT as u32) != 0;
     let errmsg: *const c_char = parse_options(
         str,
         str_end,
@@ -501,10 +594,10 @@ unsafe fn parse_options(
                 }
                 if memcmp(
                     *str as *const c_void,
-                    ::core::ptr::addr_of!((*optmap.offset(i as isize)).name) as *const c_void,
+                    ::core::ptr::addr_of!((*optmap.add(i)).name) as *const c_void,
                     name_len,
                 ) == 0
-                    && (*optmap.offset(i as isize)).name[name_len as usize] == 0
+                    && (*optmap.add(i)).name[name_len as usize] == 0
                 {
                     break;
                 }
@@ -515,7 +608,7 @@ unsafe fn parse_options(
             if value_len == 0 {
                 return crate::c_str!("Option value cannot be empty");
             }
-            if (*optmap.offset(i as isize)).option_type == OPTMAP_TYPE_LZMA_PRESET {
+            if (*optmap.add(i)).option_type == OPTMAP_TYPE_LZMA_PRESET {
                 let errmsg: *const c_char =
                     set_lzma12_preset(str, name_eq_value_end, filter_options);
                 if !errmsg.is_null() {
@@ -523,24 +616,24 @@ unsafe fn parse_options(
                 }
             } else {
                 let mut v: u32 = 0;
-                if (*optmap.offset(i as isize)).flags & OPTMAP_USE_NAME_VALUE_MAP != 0 {
+                if (*optmap.add(i)).flags & OPTMAP_USE_NAME_VALUE_MAP != 0 {
                     if value_len > NAME_LEN_MAX as size_t {
                         return crate::c_str!("Invalid option value");
                     }
-                    let map: *const name_value_map = (*optmap.offset(i as isize)).u.map;
+                    let map: *const name_value_map = (*optmap.add(i)).u.map;
                     let mut j: size_t = 0;
                     loop {
-                        if (*map.offset(j as isize)).name[0] == 0 {
+                        if (*map.add(j)).name[0] == 0 {
                             return crate::c_str!("Invalid option value");
                         }
                         if memcmp(
                             *str as *const c_void,
-                            ::core::ptr::addr_of!((*map.offset(j as isize)).name) as *const c_void,
+                            ::core::ptr::addr_of!((*map.add(j)).name) as *const c_void,
                             value_len,
                         ) == 0
-                            && (*map.offset(j as isize)).name[value_len as usize] == 0
+                            && (*map.add(j)).name[value_len as usize] == 0
                         {
-                            v = (*map.offset(j as isize)).value;
+                            v = (*map.add(j)).value;
                             break;
                         } else {
                             j += 1;
@@ -569,7 +662,7 @@ unsafe fn parse_options(
                     }
                     if p < name_eq_value_end {
                         let multiplier_start: *const c_char = p;
-                        if (*optmap.offset(i as isize)).flags & OPTMAP_USE_BYTE_SUFFIX == 0 {
+                        if (*optmap.add(i)).flags & OPTMAP_USE_BYTE_SUFFIX == 0 {
                             *str = multiplier_start;
                             return b"This option does not support any multiplier suffixes\0"
                                 as *const u8 as *const c_char;
@@ -609,16 +702,14 @@ unsafe fn parse_options(
                         }
                         v <<= shift;
                     }
-                    if v < (*optmap.offset(i as isize)).u.range.min
-                        || v > (*optmap.offset(i as isize)).u.range.max
-                    {
+                    if v < (*optmap.add(i)).u.range.min || v > (*optmap.add(i)).u.range.max {
                         return crate::c_str!("Value out of range");
                     }
                 }
                 let ptr: *mut c_void = (filter_options as *mut c_char)
-                    .offset((*optmap.offset(i as isize)).offset as isize)
+                    .offset((*optmap.add(i)).offset as isize)
                     as *mut c_void;
-                match (*optmap.offset(i as isize)).option_type {
+                match (*optmap.add(i)).option_type {
                     1 => {
                         *(ptr as *mut lzma_mode) = v as lzma_mode;
                     }
@@ -639,7 +730,7 @@ unsafe fn parse_filter(
     str: *mut *const c_char,
     str_end: *const c_char,
     filter: *mut lzma_filter,
-    allocator: *const lzma_allocator,
+    allocator: Allocator<'_>,
     only_xz: bool,
 ) -> *const c_char {
     let mut name_end: *const c_char = str_end;
@@ -665,9 +756,7 @@ unsafe fn parse_filter(
         if memcmp(
             *str as *const c_void,
             ::core::ptr::addr_of!(
-                (*(::core::ptr::addr_of!(filter_name_map) as *const filter_codec_def)
-                    .offset(i as isize))
-                .name
+                (*(::core::ptr::addr_of!(filter_name_map) as *const filter_codec_def).add(i)).name
             ) as *const c_void,
             name_len,
         ) == 0
@@ -708,7 +797,7 @@ unsafe fn str_to_filters(
     str: *mut *const c_char,
     filters: *mut lzma_filter,
     flags: u32,
-    allocator: *const lzma_allocator,
+    allocator: Allocator<'_>,
 ) -> *const c_char {
     let mut errmsg: *const c_char = core::ptr::null();
     while **str as u8 == b' ' {
@@ -730,14 +819,14 @@ unsafe fn str_to_filters(
             memchr(*str as *const c_void, ' ' as i32, str_len) as *const c_char;
         if !str_end.is_null() {
             let mut i: size_t = 1;
-            while *str_end.offset(i as isize) != 0 {
-                if *str_end.offset(i as isize) as u8 != b' ' {
+            while *str_end.add(i) != 0 {
+                if *str_end.add(i) as u8 != b' ' {
                     return crate::c_str!("Unsupported preset");
                 }
                 i += 1;
             }
         } else {
-            str_end = (*str).offset(str_len as isize);
+            str_end = (*str).add(str_len);
         }
         let mut preset: u32 = 0;
         errmsg = parse_lzma12_preset(str, str_end, ::core::ptr::addr_of_mut!(preset));
@@ -749,7 +838,7 @@ unsafe fn str_to_filters(
         if opts.is_null() {
             return crate::c_str!("Memory allocation failed");
         }
-        if lzma_lzma_preset(opts, preset) != 0 {
+        if lzma_lzma_preset(c_mut(opts), preset) != 0 {
             crate::alloc::internal_free(opts, allocator);
             return crate::c_str!("Unsupported preset");
         }
@@ -789,8 +878,8 @@ unsafe fn str_to_filters(
                 errmsg = parse_filter(
                     str,
                     filter_end,
-                    (::core::ptr::addr_of_mut!(temp_filters) as *mut lzma_filter)
-                        .offset(i_0 as isize) as *mut lzma_filter,
+                    (::core::ptr::addr_of_mut!(temp_filters) as *mut lzma_filter).add(i_0)
+                        as *mut lzma_filter,
                     allocator,
                     only_xz,
                 );
@@ -813,8 +902,10 @@ unsafe fn str_to_filters(
         if flags & LZMA_STR_NO_VALIDATION as u32 == 0 {
             let mut dummy: size_t = 0;
             let ret: lzma_ret = lzma_validate_chain(
-                ::core::ptr::addr_of_mut!(temp_filters) as *mut lzma_filter,
-                ::core::ptr::addr_of_mut!(dummy),
+                FilterChain::from_ptr(NonNull::new_unchecked(
+                    ::core::ptr::addr_of_mut!(temp_filters).cast(),
+                )),
+                &mut dummy,
             );
             if ret != LZMA_OK {
                 errmsg = b"Invalid filter chain ('lzma2' missing at the end?)\0" as *const u8
@@ -842,36 +933,50 @@ unsafe fn str_to_filters(
     }
     errmsg
 }
+/// Returns an error message, or `None` once `filters` holds the chain. The message is
+/// about the byte at `error_pos`. After an error `filters` is as it was.
+///
+/// This is inlined for the wrapper in xz-sys, which has no use for the lengths of the
+/// two strings, so that they are not counted there.
+///
+/// # Safety
+/// `allocator` must be NULL or valid.
+#[inline(always)]
 pub unsafe fn lzma_str_to_filters(
-    str: *const c_char,
-    error_pos: *mut c_int,
-    filters: *mut lzma_filter,
+    str: &CStr,
+    mut error_pos: Option<&mut c_int>,
+    filters: &mut [MaybeUninit<lzma_filter>; LZMA_FILTERS_MAX as usize + 1],
     flags: u32,
-    allocator: *const lzma_allocator,
-) -> *const c_char {
-    if !error_pos.is_null() {
+    allocator: Allocator<'_>,
+) -> Option<&'static CStr> {
+    if let Some(error_pos) = error_pos.as_deref_mut() {
         *error_pos = 0;
-    }
-    if str.is_null() || filters.is_null() {
-        return b"Unexpected core::ptr::null_mut() pointer argument(s) to lzma_str_to_filters()\0"
-            as *const u8 as *const c_char;
     }
     let supported_flags: u32 = LZMA_STR_ALL_FILTERS as u32 | LZMA_STR_NO_VALIDATION as u32;
     if flags & !supported_flags != 0 {
-        return crate::c_str!("Unsupported flags to lzma_str_to_filters()");
+        return Some(c"Unsupported flags to lzma_str_to_filters()");
     }
-    let mut used: *const c_char = str;
-    let errmsg: *const c_char =
-        str_to_filters(::core::ptr::addr_of_mut!(used), filters, flags, allocator);
-    if !error_pos.is_null() {
-        let n: size_t = used.offset_from(str) as size_t;
+    let mut used: *const c_char = str.as_ptr();
+    let errmsg: *const c_char = str_to_filters(
+        ::core::ptr::addr_of_mut!(used),
+        filters.as_mut_ptr().cast(),
+        flags,
+        allocator,
+    );
+    if let Some(error_pos) = error_pos {
+        let n: size_t = used.offset_from(str.as_ptr()) as size_t;
         *error_pos = if n > INT_MAX as size_t {
             INT_MAX
         } else {
             n as c_int
         };
     }
-    errmsg
+    if errmsg.is_null() {
+        None
+    } else {
+        // Every message is a literal.
+        Some(CStr::from_ptr(errmsg))
+    }
 }
 unsafe fn strfy_filter(
     dest: *mut lzma_str,
@@ -882,12 +987,12 @@ unsafe fn strfy_filter(
 ) {
     let mut i: size_t = 0;
     while i < optmap_count {
-        if (*optmap.offset(i as isize)).option_type != OPTMAP_TYPE_LZMA_PRESET {
+        if (*optmap.add(i)).option_type != OPTMAP_TYPE_LZMA_PRESET {
             let mut v: u32 = 0;
             let ptr: *const c_void = (filter_options as *const c_char)
-                .offset((*optmap.offset(i as isize)).offset as isize)
+                .offset((*optmap.add(i)).offset as isize)
                 as *const c_void;
-            match (*optmap.offset(i as isize)).option_type {
+            match (*optmap.add(i)).option_type {
                 1 => {
                     v = *(ptr as *const lzma_mode) as u32;
                 }
@@ -898,26 +1003,25 @@ unsafe fn strfy_filter(
                     v = *(ptr as *const u32);
                 }
             }
-            if v != 0 || (*optmap.offset(i as isize)).flags & OPTMAP_NO_STRFY_ZERO == 0 {
+            if v != 0 || (*optmap.add(i)).flags & OPTMAP_NO_STRFY_ZERO == 0 {
                 str_append_str(dest, delimiter);
                 delimiter = crate::c_str!(",");
                 str_append_str(
                     dest,
-                    ::core::ptr::addr_of!((*optmap.offset(i as isize)).name) as *const c_char,
+                    ::core::ptr::addr_of!((*optmap.add(i)).name) as *const c_char,
                 );
                 str_append_str(dest, crate::c_str!("="));
-                if (*optmap.offset(i as isize)).flags & OPTMAP_USE_NAME_VALUE_MAP != 0 {
-                    let map: *const name_value_map = (*optmap.offset(i as isize)).u.map;
+                if (*optmap.add(i)).flags & OPTMAP_USE_NAME_VALUE_MAP != 0 {
+                    let map: *const name_value_map = (*optmap.add(i)).u.map;
                     let mut j: size_t = 0;
                     loop {
-                        if (*map.offset(j as isize)).name[0] == 0 {
+                        if (*map.add(j)).name[0] == 0 {
                             str_append_str(dest, crate::c_str!("UNKNOWN"));
                             break;
-                        } else if (*map.offset(j as isize)).value == v {
+                        } else if (*map.add(j)).value == v {
                             str_append_str(
                                 dest,
-                                ::core::ptr::addr_of!((*map.offset(j as isize)).name)
-                                    as *const c_char,
+                                ::core::ptr::addr_of!((*map.add(j)).name) as *const c_char,
                             );
                             break;
                         } else {
@@ -928,7 +1032,7 @@ unsafe fn strfy_filter(
                     str_append_u32(
                         dest,
                         v,
-                        (*optmap.offset(i as isize)).flags & OPTMAP_USE_BYTE_SUFFIX != 0,
+                        (*optmap.add(i)).flags & OPTMAP_USE_BYTE_SUFFIX != 0,
                     );
                 }
             }
@@ -937,19 +1041,18 @@ unsafe fn strfy_filter(
     }
 }
 #[cfg(feature = "custom_allocator")]
+/// On success `output_str` is a string from `allocator`, otherwise NULL.
+///
+/// # Safety
+/// `allocator` must be NULL or valid.
 pub unsafe fn lzma_str_from_filters(
-    output_str: *mut *mut c_char,
-    filters: *const lzma_filter,
+    output_str: &mut *mut c_char,
+    filters: FilterChain<'_>,
     flags: u32,
-    allocator: *const lzma_allocator,
+    allocator: Allocator<'_>,
 ) -> lzma_ret {
-    if output_str.is_null() {
-        return LZMA_PROG_ERROR;
-    }
     *output_str = core::ptr::null_mut();
-    if filters.is_null() {
-        return LZMA_PROG_ERROR;
-    }
+    let filters = filters.as_ptr();
     let supported_flags: u32 = LZMA_STR_ENCODER as u32
         | LZMA_STR_DECODER as u32
         | LZMA_STR_GETOPT_LONG as u32
@@ -975,7 +1078,7 @@ pub unsafe fn lzma_str_from_filters(
         crate::c_str!(":")
     };
     let mut i: size_t = 0;
-    while (*filters.offset(i as isize)).id != LZMA_VLI_UNKNOWN {
+    while (*filters.add(i)).id != LZMA_VLI_UNKNOWN {
         if i == LZMA_FILTERS_MAX as size_t {
             str_free(::core::ptr::addr_of_mut!(dest), allocator);
             return LZMA_OPTIONS_ERROR;
@@ -996,19 +1099,19 @@ pub unsafe fn lzma_str_from_filters(
                 str_free(::core::ptr::addr_of_mut!(dest), allocator);
                 return LZMA_OPTIONS_ERROR;
             }
-            if filter_name_map[j as usize].id == (*filters.offset(i as isize)).id {
+            if filter_name_map[j as usize].id == (*filters.add(i)).id {
                 str_append_str(
                     ::core::ptr::addr_of_mut!(dest),
                     ::core::ptr::addr_of!(
                         (*(::core::ptr::addr_of!(filter_name_map) as *const filter_codec_def)
-                            .offset(j as isize))
+                            .add(j))
                         .name
                     ) as *const c_char,
                 );
                 if !show_opts {
                     break;
                 }
-                if (*filters.offset(i as isize)).options.is_null() {
+                if (*filters.add(i)).options.is_null() {
                     if !filter_name_map[j as usize].allow_null {
                         str_free(::core::ptr::addr_of_mut!(dest), allocator);
                         return LZMA_OPTIONS_ERROR;
@@ -1025,7 +1128,7 @@ pub unsafe fn lzma_str_from_filters(
                         opt_delim,
                         filter_name_map[j as usize].optmap,
                         optmap_count,
-                        (*filters.offset(i as isize)).options,
+                        (*filters.add(i)).options,
                     );
                     break;
                 }
@@ -1038,15 +1141,16 @@ pub unsafe fn lzma_str_from_filters(
     str_finish(output_str, ::core::ptr::addr_of_mut!(dest), allocator)
 }
 #[cfg(feature = "custom_allocator")]
+/// On success `output_str` is a string from `allocator`, otherwise NULL.
+///
+/// # Safety
+/// `allocator` must be NULL or valid.
 pub unsafe fn lzma_str_list_filters(
-    output_str: *mut *mut c_char,
+    output_str: &mut *mut c_char,
     filter_id: lzma_vli,
     flags: u32,
-    allocator: *const lzma_allocator,
+    allocator: Allocator<'_>,
 ) -> lzma_ret {
-    if output_str.is_null() {
-        return LZMA_PROG_ERROR;
-    }
     *output_str = core::ptr::null_mut();
     let supported_flags: u32 = LZMA_STR_ALL_FILTERS as u32
         | LZMA_STR_ENCODER as u32
@@ -1096,7 +1200,7 @@ pub unsafe fn lzma_str_list_filters(
                     ::core::ptr::addr_of_mut!(dest),
                     ::core::ptr::addr_of!(
                         (*(::core::ptr::addr_of!(filter_name_map) as *const filter_codec_def)
-                            .offset(i as isize))
+                            .add(i))
                         .name
                     ) as *const c_char,
                 );
@@ -1114,21 +1218,18 @@ pub unsafe fn lzma_str_list_filters(
                         d = crate::c_str!(",");
                         str_append_str(
                             ::core::ptr::addr_of_mut!(dest),
-                            ::core::ptr::addr_of!((*optmap.offset(j as isize)).name)
-                                as *const c_char,
+                            ::core::ptr::addr_of!((*optmap.add(j)).name) as *const c_char,
                         );
                         str_append_str(::core::ptr::addr_of_mut!(dest), crate::c_str!("=<"));
-                        if (*optmap.offset(j as isize)).option_type == OPTMAP_TYPE_LZMA_PRESET {
+                        if (*optmap.add(j)).option_type == OPTMAP_TYPE_LZMA_PRESET {
                             str_append_str(
                                 ::core::ptr::addr_of_mut!(dest),
                                 LZMA12_PRESET_STR.as_ptr(),
                             );
-                        } else if (*optmap.offset(j as isize)).flags & OPTMAP_USE_NAME_VALUE_MAP
-                            != 0
-                        {
-                            let m: *const name_value_map = (*optmap.offset(j as isize)).u.map;
+                        } else if (*optmap.add(j)).flags & OPTMAP_USE_NAME_VALUE_MAP != 0 {
+                            let m: *const name_value_map = (*optmap.add(j)).u.map;
                             let mut k: size_t = 0;
-                            while (*m.offset(k as isize)).name[0] != 0 {
+                            while (*m.add(k)).name[0] != 0 {
                                 if k > 0 {
                                     str_append_str(
                                         ::core::ptr::addr_of_mut!(dest),
@@ -1137,23 +1238,22 @@ pub unsafe fn lzma_str_list_filters(
                                 }
                                 str_append_str(
                                     ::core::ptr::addr_of_mut!(dest),
-                                    ::core::ptr::addr_of!((*m.offset(k as isize)).name)
-                                        as *const c_char,
+                                    ::core::ptr::addr_of!((*m.add(k)).name) as *const c_char,
                                 );
                                 k += 1;
                             }
                         } else {
                             let use_byte_suffix: bool =
-                                (*optmap.offset(j as isize)).flags & OPTMAP_USE_BYTE_SUFFIX != 0;
+                                (*optmap.add(j)).flags & OPTMAP_USE_BYTE_SUFFIX != 0;
                             str_append_u32(
                                 ::core::ptr::addr_of_mut!(dest),
-                                (*optmap.offset(j as isize)).u.range.min,
+                                (*optmap.add(j)).u.range.min,
                                 use_byte_suffix,
                             );
                             str_append_str(::core::ptr::addr_of_mut!(dest), crate::c_str!("-"));
                             str_append_u32(
                                 ::core::ptr::addr_of_mut!(dest),
-                                (*optmap.offset(j as isize)).u.range.max,
+                                (*optmap.add(j)).u.range.max,
                                 use_byte_suffix,
                             );
                         }
@@ -1171,108 +1271,39 @@ pub unsafe fn lzma_str_list_filters(
     }
     str_finish(output_str, ::core::ptr::addr_of_mut!(dest), allocator)
 }
-unsafe extern "C" fn run_static_initializers() {
-    lzma12_optmap = [
-        option_map {
-            name: c_chars(*b"preset\0\0\0\0\0\0"),
-            option_type: OPTMAP_TYPE_LZMA_PRESET,
-            flags: 0,
-            offset: 0,
-            u: option_value {
-                map: core::ptr::null(),
-            },
-        },
-        option_map {
-            name: c_chars(*b"dict\0\0\0\0\0\0\0\0"),
-            option_type: 0,
-            flags: OPTMAP_USE_BYTE_SUFFIX,
-            offset: 0,
-            u: option_value {
-                range: option_value_range {
-                    min: LZMA_DICT_SIZE_MIN as u32,
-                    max: (1u32 << 30).wrapping_add(1 << 29),
-                },
-            },
-        },
-        option_map {
-            name: c_chars(*b"lc\0\0\0\0\0\0\0\0\0\0"),
-            option_type: 0,
-            flags: 0,
-            offset: 20,
-            u: option_value {
-                range: option_value_range {
-                    min: LZMA_LCLP_MIN,
-                    max: LZMA_LCLP_MAX,
-                },
-            },
-        },
-        option_map {
-            name: c_chars(*b"lp\0\0\0\0\0\0\0\0\0\0"),
-            option_type: 0,
-            flags: 0,
-            offset: 24,
-            u: option_value {
-                range: option_value_range {
-                    min: LZMA_LCLP_MIN,
-                    max: LZMA_LCLP_MAX,
-                },
-            },
-        },
-        option_map {
-            name: c_chars(*b"pb\0\0\0\0\0\0\0\0\0\0"),
-            option_type: 0,
-            flags: 0,
-            offset: 28,
-            u: option_value {
-                range: option_value_range {
-                    min: LZMA_PB_MIN,
-                    max: LZMA_PB_MAX,
-                },
-            },
-        },
-        option_map {
-            name: c_chars(*b"mode\0\0\0\0\0\0\0\0"),
-            option_type: OPTMAP_TYPE_LZMA_MODE,
-            flags: OPTMAP_USE_NAME_VALUE_MAP,
-            offset: 32,
-            u: option_value {
-                map: ::core::ptr::addr_of!(lzma12_mode_map) as *const name_value_map,
-            },
-        },
-        option_map {
-            name: c_chars(*b"nice\0\0\0\0\0\0\0\0"),
-            option_type: 0,
-            flags: 0,
-            offset: 36,
-            u: option_value {
-                range: option_value_range { min: 2, max: 273 },
-            },
-        },
-        option_map {
-            name: c_chars(*b"mf\0\0\0\0\0\0\0\0\0\0"),
-            option_type: OPTMAP_TYPE_LZMA_MATCH_FINDER,
-            flags: OPTMAP_USE_NAME_VALUE_MAP,
-            offset: 40,
-            u: option_value {
-                map: ::core::ptr::addr_of!(lzma12_mf_map) as *const name_value_map,
-            },
-        },
-        option_map {
-            name: c_chars(*b"depth\0\0\0\0\0\0\0"),
-            option_type: 0,
-            flags: 0,
-            offset: 44,
-            u: option_value {
-                range: option_value_range {
-                    min: 0,
-                    max: UINT32_MAX,
-                },
-            },
-        },
-    ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::filter_common::lzma_filters_free;
+
+    #[test]
+    fn lzma12_options_parse_into_correct_fields() {
+        let mut filters = [MaybeUninit::uninit(); 5];
+        let mut error_pos: c_int = -1;
+        unsafe {
+            let msg = lzma_str_to_filters(
+                c"lzma2:dict=1MiB,lc=2,lp=1,pb=3,mode=fast,nice=100,mf=hc4,depth=7",
+                Some(&mut error_pos),
+                &mut filters,
+                0,
+                Allocator::GLOBAL,
+            );
+            assert!(msg.is_none());
+            let first = NonNull::from(&mut filters).cast::<lzma_filter>();
+            let filters = FilterChain::from_ptr(first);
+            assert_eq!(filters.iter().count(), 1);
+            assert_eq!(filters.first().id, LZMA_FILTER_LZMA2);
+            let opts = filters.first().options as *const lzma_options_lzma;
+            assert_eq!((*opts).dict_size, 1 << 20);
+            assert_eq!((*opts).lc, 2);
+            assert_eq!((*opts).lp, 1);
+            assert_eq!((*opts).pb, 3);
+            assert_eq!((*opts).mode, LZMA_MODE_FAST);
+            assert_eq!((*opts).nice_len, 100);
+            assert_eq!((*opts).mf, LZMA_MF_HC4);
+            assert_eq!((*opts).depth, 7);
+            lzma_filters_free(first, Allocator::GLOBAL);
+        }
+    }
 }
-#[used]
-#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
-#[cfg_attr(target_os = "windows", unsafe(link_section = ".CRT$XIB"))]
-#[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
-static INIT_ARRAY: [unsafe extern "C" fn(); 1] = [run_static_initializers];

@@ -1,8 +1,20 @@
+use crate::common::filter_chain::{CoderChain, FilterChain};
 use crate::lz::lz_encoder_mf::{
-    lzma_mf_bt2_find, lzma_mf_bt2_skip, lzma_mf_bt3_find, lzma_mf_bt3_skip, lzma_mf_bt4_find,
-    lzma_mf_bt4_skip, lzma_mf_hc3_find, lzma_mf_hc3_skip, lzma_mf_hc4_find, lzma_mf_hc4_skip,
+    LZ_PF_OFF, lzma_mf_bt2_find, lzma_mf_bt2_skip, lzma_mf_bt3_find, lzma_mf_bt3_skip,
+    lzma_mf_bt4_find, lzma_mf_bt4_skip, lzma_mf_hc3_find, lzma_mf_hc3_skip, lzma_mf_hc4_find,
+    lzma_mf_hc4_skip,
 };
+use crate::lzma::lzma2_encoder::lzma_lzma2_coder;
 use crate::types::*;
+
+/// `lzma_memcmplen` and the prefetching of the match finders can read this many
+/// bytes past the data in the buffer. They are allocated and initialized for
+/// that, though their values change nothing.
+const LZ_EXTRA_SIZE: u32 = if LZ_PF_OFF > LZMA_MEMCMPLEN_EXTRA {
+    LZ_PF_OFF
+} else {
+    LZMA_MEMCMPLEN_EXTRA
+};
 
 #[derive(Copy, Clone)]
 #[repr(C)]
@@ -24,7 +36,6 @@ pub struct lzma_coder {
     pub mf: lzma_mf,
     pub next: lzma_next_coder,
 }
-pub const LZMA_MEMCMPLEN_EXTRA: u32 = 0;
 #[inline]
 unsafe fn move_window(mf: *mut lzma_mf) {
     debug_assert!((*mf).read_pos > (*mf).keep_size_before);
@@ -43,7 +54,7 @@ unsafe fn move_window(mf: *mut lzma_mf) {
 }
 unsafe fn fill_window(
     coder: *mut lzma_coder,
-    allocator: *const lzma_allocator,
+    allocator: Allocator<'_>,
     input: *const u8,
     in_pos: *mut size_t,
     in_size: size_t,
@@ -54,9 +65,8 @@ unsafe fn fill_window(
         move_window(::core::ptr::addr_of_mut!((*coder).mf));
     }
     let mut write_pos: size_t = (*coder).mf.write_pos as size_t;
-    let mut ret = if let Some(code) = (*coder).next.code {
-        code(
-            (*coder).next.coder,
+    let mut ret = if (*coder).next.coder.is_some() {
+        (*coder).next.code(
             allocator,
             input,
             in_pos,
@@ -83,9 +93,9 @@ unsafe fn fill_window(
     };
     (*coder).mf.write_pos = write_pos as u32;
     core::ptr::write_bytes(
-        (*coder).mf.buffer.offset(write_pos as isize) as *mut u8,
+        (*coder).mf.buffer.add(write_pos) as *mut u8,
         0 as u8,
-        0,
+        LZ_EXTRA_SIZE as usize,
     );
     if ret == LZMA_STREAM_END {
         ret = LZMA_OK;
@@ -103,9 +113,89 @@ unsafe fn fill_window(
     }
     ret
 }
+/// The encoder the LZ layer drives, the counterpart of
+/// [`lzma_lz_decoder`](crate::lz::lz_decoder::lzma_lz_decoder). The
+/// implementations are LZMA1 and LZMA2, so the table of function pointers C
+/// keeps here is an enum and every call below is a direct one.
+#[derive(Copy, Clone)]
+pub enum lzma_lz_encoder {
+    /// Before the filter's init function fills this in, and after `end`.
+    Uninitialized,
+    Lzma1(*mut lzma_lzma1_encoder),
+    Lzma2(*mut lzma_lzma2_coder),
+}
+
+#[cold]
+fn uninitialized() -> ! {
+    panic!("uninitialized LZ encoder callback")
+}
+
+impl lzma_lz_encoder {
+    pub unsafe fn code(
+        &mut self,
+        mf: *mut lzma_mf,
+        out: *mut u8,
+        out_pos: *mut size_t,
+        out_size: size_t,
+    ) -> lzma_ret {
+        match *self {
+            Self::Lzma1(coder) => {
+                crate::lzma::lzma_encoder::lzma_encode(coder, mf, out, out_pos, out_size)
+            }
+            Self::Lzma2(coder) => {
+                crate::lzma::lzma2_encoder::lzma2_encode(&mut *coder, mf, out, out_pos, out_size)
+            }
+            Self::Uninitialized => uninitialized(),
+        }
+    }
+
+    pub unsafe fn end(&mut self, allocator: Allocator<'_>) {
+        match *self {
+            Self::Lzma1(coder) => crate::alloc::internal_free(coder, allocator),
+            Self::Lzma2(coder) => {
+                crate::lzma::lzma2_encoder::lzma2_encoder_end(&mut *coder, allocator);
+                crate::alloc::internal_free(coder, allocator);
+            }
+            Self::Uninitialized => {
+                #[cfg(feature = "custom_allocator")]
+                crate::alloc::internal_free_bytes(core::ptr::null_mut(), 0, allocator);
+            }
+        }
+        *self = Self::Uninitialized;
+    }
+
+    /// Only LZMA2 can update its options; C stores `NULL` for the others and
+    /// the caller answers `LZMA_PROG_ERROR`, which is what the other arms do.
+    pub unsafe fn options_update(&mut self, filter: &lzma_filter) -> lzma_ret {
+        match *self {
+            Self::Lzma2(coder) => {
+                crate::lzma::lzma2_encoder::lzma2_encoder_options_update(&mut *coder, filter)
+            }
+            _ => LZMA_PROG_ERROR,
+        }
+    }
+
+    /// Only LZMA1 has this. `None` is C's NULL slot, which leaves the answer
+    /// to the caller.
+    pub unsafe fn set_out_limit(
+        &mut self,
+        uncomp_size: *mut u64,
+        out_limit: u64,
+    ) -> Option<lzma_ret> {
+        match *self {
+            Self::Lzma1(coder) => Some(crate::lzma::lzma_encoder::lzma_lzma_set_out_limit(
+                coder,
+                uncomp_size,
+                out_limit,
+            )),
+            _ => None,
+        }
+    }
+}
+
 unsafe fn lz_encode(
-    coder_ptr: *mut c_void,
-    allocator: *const lzma_allocator,
+    coder: &mut lzma_coder,
+    allocator: Allocator<'_>,
     input: *const u8,
     in_pos: *mut size_t,
     in_size: size_t,
@@ -114,23 +204,19 @@ unsafe fn lz_encode(
     out_size: size_t,
     action: lzma_action,
 ) -> lzma_ret {
-    let coder: *mut lzma_coder = coder_ptr as *mut lzma_coder;
     while *out_pos < out_size && (*in_pos < in_size || action != LZMA_RUN) {
-        if (*coder).mf.action == LZMA_RUN && (*coder).mf.read_pos >= (*coder).mf.read_limit {
+        if coder.mf.action == LZMA_RUN && coder.mf.read_pos >= coder.mf.read_limit {
             let ret_: lzma_ret = fill_window(coder, allocator, input, in_pos, in_size, action);
             if ret_ != LZMA_OK {
                 return ret_;
             }
         }
-        let ret: lzma_ret = ((*coder).lz.code)(
-            (*coder).lz.coder,
-            ::core::ptr::addr_of_mut!((*coder).mf),
-            out,
-            out_pos,
-            out_size,
-        );
+        let ret: lzma_ret =
+            coder
+                .lz
+                .code(::core::ptr::addr_of_mut!(coder.mf), out, out_pos, out_size);
         if ret != LZMA_OK {
-            (*coder).mf.action = LZMA_RUN;
+            coder.mf.action = LZMA_RUN;
             return ret;
         }
     }
@@ -138,7 +224,7 @@ unsafe fn lz_encode(
 }
 unsafe fn lz_encoder_prepare(
     mf: *mut lzma_mf,
-    allocator: *const lzma_allocator,
+    allocator: Allocator<'_>,
     lz_options: *const lzma_lz_options,
 ) -> bool {
     if (*lz_options).dict_size < LZMA_DICT_SIZE_MIN as size_t
@@ -161,7 +247,7 @@ unsafe fn lz_encoder_prepare(
     if !(*mf).buffer.is_null() && old_size != (*mf).size {
         crate::alloc::internal_free_array(
             (*mf).buffer,
-            (old_size + LZMA_MEMCMPLEN_EXTRA) as size_t,
+            (old_size + LZ_EXTRA_SIZE) as size_t,
             allocator,
         );
         (*mf).buffer = core::ptr::null_mut();
@@ -246,22 +332,17 @@ unsafe fn lz_encoder_prepare(
 }
 unsafe fn lz_encoder_init(
     mf: *mut lzma_mf,
-    allocator: *const lzma_allocator,
+    allocator: Allocator<'_>,
     lz_options: *const lzma_lz_options,
 ) -> bool {
     if (*mf).buffer.is_null() {
         (*mf).buffer = crate::alloc::internal_alloc_array::<u8>(
-            ((*mf).size + LZMA_MEMCMPLEN_EXTRA) as size_t,
+            ((*mf).size + LZ_EXTRA_SIZE) as size_t,
             allocator,
         );
         if (*mf).buffer.is_null() {
             return true;
         }
-        core::ptr::write_bytes(
-            (*mf).buffer.offset((*mf).size as isize) as *mut u8,
-            0 as u8,
-            0,
-        );
     }
     (*mf).offset = (*mf).cyclic_size;
     (*mf).read_pos = 0;
@@ -303,13 +384,18 @@ unsafe fn lz_encoder_init(
             (*mf).buffer as *mut u8,
             (*mf).write_pos as size_t,
         );
+        core::ptr::write_bytes(
+            (*mf).buffer.offset((*mf).write_pos as isize),
+            0,
+            LZ_EXTRA_SIZE as usize,
+        );
         (*mf).action = LZMA_SYNC_FLUSH;
         ((*mf).skip)(mf, (*mf).write_pos);
     }
     (*mf).action = LZMA_RUN;
     false
 }
-pub fn lzma_lz_encoder_memusage(lz_options: *const lzma_lz_options) -> u64 {
+pub fn lzma_lz_encoder_memusage(lz_options: &lzma_lz_options) -> u64 {
     let mut mf: lzma_mf = lzma_mf_s {
         buffer: core::ptr::null_mut(),
         size: 0,
@@ -335,138 +421,83 @@ pub fn lzma_lz_encoder_memusage(lz_options: *const lzma_lz_options) -> u64 {
         hash_count: 0,
         sons_count: 0,
     };
-    if unsafe { lz_encoder_prepare(::core::ptr::addr_of_mut!(mf), core::ptr::null(), lz_options) } {
+    if unsafe { lz_encoder_prepare(::core::ptr::addr_of_mut!(mf), Allocator::GLOBAL, lz_options) } {
         return UINT64_MAX;
     }
+    // mf.size, not mf.size + LZ_EXTRA_SIZE: lz_encoder.c reports the
+    // same figure and leaves the tail padding out of the estimate. The buffer
+    // is still allocated with the padding, so this under-reports by EXTRA
+    // bytes exactly as the C original does.
     ((mf.hash_count as u64) + (mf.sons_count as u64)) * core::mem::size_of::<u32>() as u64
         + mf.size as u64
         + core::mem::size_of::<lzma_coder>() as u64
 }
-unsafe fn lz_encoder_end(coder_ptr: *mut c_void, allocator: *const lzma_allocator) {
-    let coder: *mut lzma_coder = coder_ptr as *mut lzma_coder;
-    lzma_next_end(::core::ptr::addr_of_mut!((*coder).next), allocator);
-    crate::alloc::internal_free_array((*coder).mf.son, (*coder).mf.sons_count as size_t, allocator);
+unsafe fn lz_encoder_end(coder: &mut lzma_coder, allocator: Allocator<'_>) {
+    lzma_next_end(::core::ptr::addr_of_mut!(coder.next), allocator);
+    crate::alloc::internal_free_array(coder.mf.son, coder.mf.sons_count as size_t, allocator);
+    crate::alloc::internal_free_array(coder.mf.hash, coder.mf.hash_count as size_t, allocator);
     crate::alloc::internal_free_array(
-        (*coder).mf.hash,
-        (*coder).mf.hash_count as size_t,
+        coder.mf.buffer,
+        (coder.mf.size + LZ_EXTRA_SIZE) as size_t,
         allocator,
     );
-    crate::alloc::internal_free_array(
-        (*coder).mf.buffer,
-        ((*coder).mf.size + LZMA_MEMCMPLEN_EXTRA) as size_t,
-        allocator,
-    );
-    if let Some(end) = (*coder).lz.end {
-        end((*coder).lz.coder, allocator);
-    } else {
-        #[cfg(feature = "custom_allocator")]
-        crate::alloc::internal_free_bytes((*coder).lz.coder, 0, allocator);
-        #[cfg(not(feature = "custom_allocator"))]
-        debug_assert!((*coder).lz.coder.is_null());
-    }
-    crate::alloc::internal_free(coder, allocator);
+    coder.lz.end(allocator);
 }
 unsafe fn lz_encoder_update(
-    coder_ptr: *mut c_void,
-    allocator: *const lzma_allocator,
-    _filters_null: *const lzma_filter,
-    reversed_filters: *const lzma_filter,
+    coder: &mut lzma_coder,
+    allocator: Allocator<'_>,
+    _filters_null: FilterChain<'_>,
+    reversed_filters: FilterChain<'_>,
 ) -> lzma_ret {
-    let coder: *mut lzma_coder = coder_ptr as *mut lzma_coder;
-    let Some(options_update) = (*coder).lz.options_update else {
-        return LZMA_PROG_ERROR;
-    };
-    let ret_: lzma_ret = options_update((*coder).lz.coder, reversed_filters);
+    let ret_: lzma_ret = coder.lz.options_update(reversed_filters.first());
     if ret_ != LZMA_OK {
         return ret_;
     }
     lzma_next_filter_update(
-        ::core::ptr::addr_of_mut!((*coder).next),
+        ::core::ptr::addr_of_mut!(coder.next),
         allocator,
-        reversed_filters.offset(1),
+        reversed_filters.rest(),
     )
 }
 unsafe fn lz_encoder_set_out_limit(
-    coder_ptr: *mut c_void,
+    coder: &mut lzma_coder,
     uncomp_size: *mut u64,
     out_limit: u64,
 ) -> lzma_ret {
-    let coder: *mut lzma_coder = coder_ptr as *mut lzma_coder;
-    if (*coder).next.code.is_none() {
-        if let Some(set_out_limit) = (*coder).lz.set_out_limit {
-            return set_out_limit((*coder).lz.coder, uncomp_size, out_limit);
+    if coder.next.coder.is_none() {
+        if let Some(ret) = coder.lz.set_out_limit(uncomp_size, out_limit) {
+            return ret;
         }
     }
     LZMA_OPTIONS_ERROR
 }
 pub unsafe fn lzma_lz_encoder_init(
     next: *mut lzma_next_coder,
-    allocator: *const lzma_allocator,
-    filters: *const lzma_filter_info,
+    allocator: Allocator<'_>,
+    filters: CoderChain<'_>,
     lz_init: unsafe fn(
         *mut lzma_lz_encoder,
-        *const lzma_allocator,
+        Allocator<'_>,
         lzma_vli,
         *const c_void,
         *mut lzma_lz_options,
     ) -> lzma_ret,
 ) -> lzma_ret {
-    let mut coder: *mut lzma_coder = (*next).coder as *mut lzma_coder;
+    let mut coder: *mut lzma_coder = (*next).coder_as::<lzma_coder>();
     if coder.is_null() {
         coder = crate::alloc::internal_alloc_object::<lzma_coder>(allocator);
         if coder.is_null() {
             return LZMA_MEM_ERROR;
         }
-        (*next).coder = coder as *mut c_void;
-        (*next).code = Some(
-            lz_encode
-                as unsafe fn(
-                    *mut c_void,
-                    *const lzma_allocator,
-                    *const u8,
-                    *mut size_t,
-                    size_t,
-                    *mut u8,
-                    *mut size_t,
-                    size_t,
-                    lzma_action,
-                ) -> lzma_ret,
-        );
-        (*next).end = Some(lz_encoder_end as unsafe fn(*mut c_void, *const lzma_allocator) -> ());
-        (*next).update = Some(
-            lz_encoder_update
-                as unsafe fn(
-                    *mut c_void,
-                    *const lzma_allocator,
-                    *const lzma_filter,
-                    *const lzma_filter,
-                ) -> lzma_ret,
-        );
-        (*next).set_out_limit =
-            Some(lz_encoder_set_out_limit as unsafe fn(*mut c_void, *mut u64, u64) -> lzma_ret);
-        (*coder).lz.coder = core::ptr::null_mut();
-        (*coder).lz.code = lzma_lz_encoder_code_uninitialized;
-        (*coder).lz.end = None;
-        (*coder).lz.options_update = None;
-        (*coder).lz.set_out_limit = None;
+        (*next).set_coder(coder);
+        (*coder).lz = lzma_lz_encoder::Uninitialized;
         (*coder).mf.buffer = core::ptr::null_mut();
         (*coder).mf.size = 0;
         (*coder).mf.hash = core::ptr::null_mut();
         (*coder).mf.son = core::ptr::null_mut();
         (*coder).mf.hash_count = 0;
         (*coder).mf.sons_count = 0;
-        (*coder).next = lzma_next_coder_s {
-            coder: core::ptr::null_mut(),
-            id: LZMA_VLI_UNKNOWN,
-            init: 0,
-            code: None,
-            end: None,
-            get_progress: None,
-            get_check: None,
-            memconfig: None,
-            update: None,
-            set_out_limit: None,
-        };
+        (*coder).next = LZMA_NEXT_CODER_INIT;
     }
     let mut lz_options: lzma_lz_options = lzma_lz_options {
         before_size: 0,
@@ -482,14 +513,14 @@ pub unsafe fn lzma_lz_encoder_init(
     let ret_: lzma_ret = lz_init(
         ::core::ptr::addr_of_mut!((*coder).lz),
         allocator,
-        (*filters).id,
-        (*filters).options,
+        filters.first().id,
+        filters.first().options,
         ::core::ptr::addr_of_mut!(lz_options),
     );
     if ret_ != LZMA_OK {
         return ret_;
     }
-    if (*coder).lz.coder.is_null() {
+    if matches!((*coder).lz, lzma_lz_encoder::Uninitialized) {
         return LZMA_PROG_ERROR;
     }
     if lz_encoder_prepare(
@@ -509,8 +540,42 @@ pub unsafe fn lzma_lz_encoder_init(
     lzma_next_filter_init(
         ::core::ptr::addr_of_mut!((*coder).next),
         allocator,
-        filters.offset(1),
+        filters.rest(),
     )
+}
+impl NextCoder for lzma_coder {
+    unsafe fn code(
+        &mut self,
+        allocator: Allocator<'_>,
+        input: *const u8,
+        in_pos: *mut size_t,
+        in_size: size_t,
+        out: *mut u8,
+        out_pos: *mut size_t,
+        out_size: size_t,
+        action: lzma_action,
+    ) -> lzma_ret {
+        lz_encode(
+            self, allocator, input, in_pos, in_size, out, out_pos, out_size, action,
+        )
+    }
+    unsafe fn end(&mut self, allocator: Allocator<'_>) {
+        lz_encoder_end(self, allocator)
+    }
+    fn can_update(&self) -> bool {
+        true
+    }
+    unsafe fn update(
+        &mut self,
+        allocator: Allocator<'_>,
+        filters: FilterChain<'_>,
+        reversed_filters: FilterChain<'_>,
+    ) -> lzma_ret {
+        lz_encoder_update(self, allocator, filters, reversed_filters)
+    }
+    unsafe fn set_out_limit(&mut self, uncomp_size: *mut u64, out_limit: u64) -> Option<lzma_ret> {
+        Some(lz_encoder_set_out_limit(self, uncomp_size, out_limit))
+    }
 }
 pub fn lzma_mf_is_supported(mf: lzma_match_finder) -> lzma_bool {
     match mf {

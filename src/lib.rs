@@ -65,47 +65,282 @@ compile_error!("Enable `xz-core`, `xz-sys`, or `liblzma-sys`");
 #[cfg(feature = "xz-core")]
 pub(crate) mod sys {
     pub(crate) use xz_core::check::check::lzma_check_is_supported;
+    #[cfg(feature = "parallel")]
+    pub(crate) use xz_core::common::stream_mt::{
+        lzma_stream_decoder_mt, lzma_stream_encoder_mt, lzma_stream_encoder_mt_memusage,
+    };
     pub(crate) use xz_core::common::{
         alone_decoder::lzma_alone_decoder,
         alone_encoder::lzma_alone_encoder,
         auto_decoder::lzma_auto_decoder,
         common::{lzma_code, lzma_end, lzma_memlimit_get, lzma_memlimit_set},
         easy_encoder::lzma_easy_encoder,
-        filter_decoder::{lzma_properties_decode, lzma_raw_decoder},
-        filter_encoder::lzma_raw_encoder,
-        index::{lzma_index_end, lzma_index_uncompressed_size},
+        filter_decoder::lzma_properties_decode,
+        index::lzma_index_end,
+        index::lzma_index_uncompressed_size,
         index_decoder::lzma_index_buffer_decode,
         lzip_decoder::lzma_lzip_decoder,
         stream_decoder::lzma_stream_decoder,
-        stream_encoder::lzma_stream_encoder,
         stream_flags_decoder::lzma_stream_footer_decode,
         string_conversion::LZMA_PRESET_DEFAULT,
-    };
-    #[cfg(feature = "parallel")]
-    pub(crate) use xz_core::common::{
-        filter_encoder::lzma_mt_block_size,
-        stream_mt::{
-            lzma_stream_decoder_mt, lzma_stream_encoder_mt, lzma_stream_encoder_mt_memusage,
-        },
     };
     pub(crate) use xz_core::lz::lz_encoder::lzma_mf_is_supported;
     pub(crate) use xz_core::lzma::lzma_encoder_presets::{
         lzma_lzma_preset, LZMA_PRESET_LEVEL_MASK,
     };
     pub(crate) use xz_core::types::*;
+
+    use std::ptr::NonNull;
+    use xz_core::common::filter_chain::FilterChain;
+
+    /// What the crate passes for the default allocator.
+    pub(crate) const DEFAULT_ALLOCATOR: Allocator<'static> = Allocator::GLOBAL;
+
+    /// The crate calls these with the array that `Filters` keeps, whose last entry
+    /// ends the chain. This backend takes a chain, so the adapters make one.
+    unsafe fn chain<'a>(filters: *const lzma_filter) -> FilterChain<'a> {
+        unsafe { FilterChain::from_ptr(NonNull::new_unchecked(filters.cast_mut())) }
+    }
+
+    pub(crate) unsafe fn lzma_stream_encoder(
+        strm: &mut lzma_stream,
+        filters: *const lzma_filter,
+        check: lzma_check,
+    ) -> lzma_ret {
+        unsafe { xz_core::common::stream_encoder::lzma_stream_encoder(strm, chain(filters), check) }
+    }
+
+    pub(crate) unsafe fn lzma_raw_encoder(
+        strm: &mut lzma_stream,
+        filters: *const lzma_filter,
+    ) -> lzma_ret {
+        unsafe { xz_core::common::filter_encoder::lzma_raw_encoder(strm, chain(filters)) }
+    }
+
+    pub(crate) unsafe fn lzma_raw_decoder(
+        strm: &mut lzma_stream,
+        filters: *const lzma_filter,
+    ) -> lzma_ret {
+        unsafe { xz_core::common::filter_decoder::lzma_raw_decoder(strm, chain(filters)) }
+    }
+
+    pub(crate) unsafe fn lzma_filters_free(filters: *mut lzma_filter, allocator: Allocator<'_>) {
+        unsafe {
+            xz_core::common::filter_common::lzma_filters_free(
+                NonNull::new_unchecked(filters),
+                allocator,
+            )
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    pub(crate) unsafe fn lzma_mt_block_size(filters: *const lzma_filter) -> u64 {
+        unsafe { xz_core::common::filter_encoder::lzma_mt_block_size(chain(filters)) }
+    }
 }
 
 #[cfg(feature = "xz-sys")]
 pub(crate) mod sys {
     pub(crate) use xz_sys::*;
+
+    type IndexPtr = *mut lzma_index;
+
+    /// What the crate passes for the default allocator.
+    pub(crate) const DEFAULT_ALLOCATOR: *const lzma_allocator = std::ptr::null();
+
+    /// The crate calls this with references and a slice. This backend takes
+    /// pointers and a length, so the adapter takes them from those.
+    pub(crate) unsafe fn lzma_index_buffer_decode(
+        i: &mut IndexPtr,
+        memlimit: &mut u64,
+        allocator: *const lzma_allocator,
+        input: &[u8],
+        in_pos: &mut usize,
+    ) -> lzma_ret {
+        unsafe {
+            xz_sys::lzma_index_buffer_decode(
+                i,
+                memlimit,
+                allocator,
+                input.as_ptr(),
+                in_pos,
+                input.len(),
+            )
+        }
+    }
+
+    /// The crate calls this with a reference and a slice. This backend takes a
+    /// pointer and a length, so the adapter takes them from the slice.
+    pub(crate) unsafe fn lzma_properties_decode(
+        filter: &mut lzma_filter,
+        allocator: *const lzma_allocator,
+        props: &[u8],
+    ) -> lzma_ret {
+        unsafe { xz_sys::lzma_properties_decode(filter, allocator, props.as_ptr(), props.len()) }
+    }
+
+    /// The crate calls this with a reference. This backend takes a pointer, so
+    /// the adapter takes it from the reference.
+    pub(crate) fn lzma_index_uncompressed_size(i: &lzma_index) -> lzma_vli {
+        unsafe { xz_sys::lzma_index_uncompressed_size(i) }
+    }
+
+    /// xz-core takes a non-null pointer; this backend takes a nullable one.
+    pub(crate) unsafe fn lzma_index_end(
+        i: std::ptr::NonNull<lzma_index>,
+        allocator: *const lzma_allocator,
+    ) {
+        unsafe { xz_sys::lzma_index_end(i.as_ptr(), allocator) }
+    }
+
+    /// The crate calls this with a reference and a twelve-byte footer. This
+    /// backend takes pointers, so the adapter takes them from the arguments.
+    pub(crate) fn lzma_stream_footer_decode(
+        options: &mut lzma_stream_flags,
+        input: &[u8; LZMA_STREAM_HEADER_SIZE as usize],
+    ) -> lzma_ret {
+        unsafe { xz_sys::lzma_stream_footer_decode(options, input.as_ptr()) }
+    }
+
+    /// The crate calls this with a reference. This backend takes a pointer, so
+    /// the adapter takes it from the reference.
+    pub(crate) unsafe fn lzma_alone_encoder(
+        strm: &mut lzma_stream,
+        options: &lzma_options_lzma,
+    ) -> lzma_ret {
+        unsafe { xz_sys::lzma_alone_encoder(strm, options as *const _) }
+    }
+
+    /// The crate calls this with a reference. This backend takes a pointer, so
+    /// the adapter takes it from the reference.
+    #[cfg(feature = "parallel")]
+    pub(crate) unsafe fn lzma_stream_encoder_mt(
+        strm: &mut lzma_stream,
+        options: &lzma_mt,
+    ) -> lzma_ret {
+        unsafe { xz_sys::lzma_stream_encoder_mt(strm, options as *const _) }
+    }
+
+    /// The crate calls this with a reference. This backend takes a pointer, so
+    /// the adapter takes it from the reference.
+    #[cfg(feature = "parallel")]
+    pub(crate) unsafe fn lzma_stream_decoder_mt(
+        strm: &mut lzma_stream,
+        options: &lzma_mt,
+    ) -> lzma_ret {
+        unsafe { xz_sys::lzma_stream_decoder_mt(strm, options as *const _) }
+    }
+
+    /// The crate calls this with a reference. This backend takes a pointer, so
+    /// the adapter takes it from the reference.
+    #[cfg(feature = "parallel")]
+    pub(crate) fn lzma_stream_encoder_mt_memusage(options: &lzma_mt) -> u64 {
+        unsafe { xz_sys::lzma_stream_encoder_mt_memusage(options as *const _) }
+    }
 }
 
 #[cfg(feature = "liblzma-sys")]
 pub(crate) mod sys {
     pub(crate) use liblzma_sys::*;
+
+    type IndexPtr = *mut lzma_index;
+
+    /// What the crate passes for the default allocator.
+    pub(crate) const DEFAULT_ALLOCATOR: *const lzma_allocator = std::ptr::null();
+
+    /// The crate calls this with references and a slice. This backend takes
+    /// pointers and a length, so the adapter takes them from those.
+    pub(crate) unsafe fn lzma_index_buffer_decode(
+        i: &mut IndexPtr,
+        memlimit: &mut u64,
+        allocator: *const lzma_allocator,
+        input: &[u8],
+        in_pos: &mut usize,
+    ) -> lzma_ret {
+        unsafe {
+            liblzma_sys::lzma_index_buffer_decode(
+                i,
+                memlimit,
+                allocator,
+                input.as_ptr(),
+                in_pos,
+                input.len(),
+            )
+        }
+    }
+
+    /// The crate calls this with a reference and a slice. This backend takes a
+    /// pointer and a length, so the adapter takes them from the slice.
+    pub(crate) unsafe fn lzma_properties_decode(
+        filter: &mut lzma_filter,
+        allocator: *const lzma_allocator,
+        props: &[u8],
+    ) -> lzma_ret {
+        unsafe {
+            liblzma_sys::lzma_properties_decode(filter, allocator, props.as_ptr(), props.len())
+        }
+    }
+
+    /// The crate calls this with a reference. This backend takes a pointer, so
+    /// the adapter takes it from the reference.
+    pub(crate) fn lzma_index_uncompressed_size(i: &lzma_index) -> lzma_vli {
+        unsafe { liblzma_sys::lzma_index_uncompressed_size(i) }
+    }
+
+    /// xz-core takes a non-null pointer; this backend takes a nullable one.
+    pub(crate) unsafe fn lzma_index_end(
+        i: std::ptr::NonNull<lzma_index>,
+        allocator: *const lzma_allocator,
+    ) {
+        unsafe { liblzma_sys::lzma_index_end(i.as_ptr(), allocator) }
+    }
+
+    /// The crate calls this with a reference and a twelve-byte footer. This
+    /// backend takes pointers, so the adapter takes them from the arguments.
+    pub(crate) fn lzma_stream_footer_decode(
+        options: &mut lzma_stream_flags,
+        input: &[u8; LZMA_STREAM_HEADER_SIZE as usize],
+    ) -> lzma_ret {
+        unsafe { liblzma_sys::lzma_stream_footer_decode(options, input.as_ptr()) }
+    }
+
+    /// The crate calls this with a reference. This backend takes a pointer, so
+    /// the adapter takes it from the reference.
+    pub(crate) unsafe fn lzma_alone_encoder(
+        strm: &mut lzma_stream,
+        options: &lzma_options_lzma,
+    ) -> lzma_ret {
+        unsafe { liblzma_sys::lzma_alone_encoder(strm, options as *const _) }
+    }
+
+    /// The crate calls this with a reference. This backend takes a pointer, so
+    /// the adapter takes it from the reference.
+    #[cfg(feature = "parallel")]
+    pub(crate) unsafe fn lzma_stream_encoder_mt(
+        strm: &mut lzma_stream,
+        options: &lzma_mt,
+    ) -> lzma_ret {
+        unsafe { liblzma_sys::lzma_stream_encoder_mt(strm, options as *const _) }
+    }
+
+    /// The crate calls this with a reference. This backend takes a pointer, so
+    /// the adapter takes it from the reference.
+    #[cfg(feature = "parallel")]
+    pub(crate) unsafe fn lzma_stream_decoder_mt(
+        strm: &mut lzma_stream,
+        options: &lzma_mt,
+    ) -> lzma_ret {
+        unsafe { liblzma_sys::lzma_stream_decoder_mt(strm, options as *const _) }
+    }
+
+    /// The crate calls this with a reference. This backend takes a pointer, so
+    /// the adapter takes it from the reference.
+    #[cfg(feature = "parallel")]
+    pub(crate) fn lzma_stream_encoder_mt_memusage(options: &lzma_mt) -> u64 {
+        unsafe { liblzma_sys::lzma_stream_encoder_mt_memusage(options as *const _) }
+    }
 }
 
-use crate::sys as liblzma_sys;
 use std::io::{self, prelude::*};
 
 pub mod stream;
@@ -126,7 +361,7 @@ pub fn decode_all<R: Read>(source: R) -> io::Result<Vec<u8>> {
 
 /// Compress from the given source as if using a [read::XzEncoder].
 ///
-/// The input data must be in the xz format.
+/// The output data will be in the xz format.
 /// The `level` argument is typically 0-9 with 6 being a good default.
 /// To use the slower `xz --extreme`-style preset, bitwise-OR a level with
 /// [`stream::PRESET_EXTREME`] (for example, `6 | stream::PRESET_EXTREME`).
@@ -159,64 +394,55 @@ pub fn copy_decode<R: Read, W: Write>(source: R, mut destination: W) -> io::Resu
 /// Find the size in bytes of uncompressed data from xz file.
 pub fn uncompressed_size<R: Read + Seek>(mut source: R) -> io::Result<u64> {
     use std::mem::MaybeUninit;
-    let mut footer = [0u8; liblzma_sys::LZMA_STREAM_HEADER_SIZE as usize];
+    let mut footer = [0u8; sys::LZMA_STREAM_HEADER_SIZE as usize];
 
-    source.seek(io::SeekFrom::End(
-        0 - (liblzma_sys::LZMA_STREAM_HEADER_SIZE as i64),
-    ))?;
+    source.seek(io::SeekFrom::End(0 - (sys::LZMA_STREAM_HEADER_SIZE as i64)))?;
     source.read_exact(&mut footer)?;
 
     let lzma_stream_flags = unsafe {
-        let mut lzma_stream_flags = MaybeUninit::uninit();
-        let ret =
-            liblzma_sys::lzma_stream_footer_decode(lzma_stream_flags.as_mut_ptr(), footer.as_ptr());
+        let mut lzma_stream_flags = MaybeUninit::zeroed();
+        let ret = sys::lzma_stream_footer_decode(lzma_stream_flags.assume_init_mut(), &footer);
 
-        if ret != liblzma_sys::LZMA_OK {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                "Failed to parse lzma footer",
-            ));
+        if ret != sys::LZMA_OK {
+            return Err(io::Error::other("Failed to parse lzma footer"));
         }
 
         lzma_stream_flags.assume_init()
     };
 
+    // backward_size can exceed usize on 32-bit targets; fail cleanly instead
+    // of truncating.
     let index_plus_footer =
-        liblzma_sys::LZMA_STREAM_HEADER_SIZE as usize + lzma_stream_flags.backward_size as usize;
+        usize::try_from(sys::LZMA_STREAM_HEADER_SIZE as u64 + lzma_stream_flags.backward_size)
+            .map_err(|_| io::Error::other("lzma index too large"))?;
 
     source.seek(io::SeekFrom::End(0 - index_plus_footer as i64))?;
 
-    let buf = source
-        .bytes()
-        .take(index_plus_footer)
-        .collect::<io::Result<Vec<u8>>>()?;
+    let mut buf = Vec::new();
+    source
+        .take(index_plus_footer as u64)
+        .read_to_end(&mut buf)?;
 
     let uncompressed_size = unsafe {
-        let mut i: MaybeUninit<*mut liblzma_sys::lzma_index> = MaybeUninit::uninit();
+        let mut i: *mut sys::lzma_index = std::ptr::null_mut();
         let mut memlimit = u64::MAX;
         let mut in_pos = 0usize;
 
-        let ret = liblzma_sys::lzma_index_buffer_decode(
-            i.as_mut_ptr(),
+        let ret = sys::lzma_index_buffer_decode(
+            &mut i,
             &mut memlimit,
-            std::ptr::null(),
-            buf.as_ptr(),
+            sys::DEFAULT_ALLOCATOR,
+            &buf,
             &mut in_pos,
-            buf.len(),
         );
 
-        if ret != liblzma_sys::LZMA_OK {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                "Failed to parse lzma footer",
-            ));
+        if ret != sys::LZMA_OK {
+            return Err(io::Error::other("Failed to parse lzma footer"));
         }
 
-        let i = i.assume_init();
+        let uncompressed_size = sys::lzma_index_uncompressed_size(i.as_ref().unwrap());
 
-        let uncompressed_size = liblzma_sys::lzma_index_uncompressed_size(i);
-
-        liblzma_sys::lzma_index_end(i, std::ptr::null());
+        sys::lzma_index_end(std::ptr::NonNull::new(i).unwrap(), sys::DEFAULT_ALLOCATOR);
 
         uncompressed_size
     };

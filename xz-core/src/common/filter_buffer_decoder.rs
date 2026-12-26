@@ -1,45 +1,29 @@
+use crate::buffer::{InBuf, OutBuf};
+use crate::common::filter_chain::FilterChain;
 use crate::types::*;
+/// # Safety
+/// `allocator` must be NULL or valid.
 pub unsafe fn lzma_raw_buffer_decode(
-    filters: *const lzma_filter,
-    allocator: *const lzma_allocator,
-    input: *const u8,
-    in_pos: *mut size_t,
-    in_size: size_t,
-    out: *mut u8,
-    out_pos: *mut size_t,
-    out_size: size_t,
+    filters: FilterChain<'_>,
+    allocator: Allocator<'_>,
+    input: InBuf<'_>,
+    in_pos: &mut size_t,
+    out: OutBuf<'_>,
+    out_pos: &mut size_t,
 ) -> lzma_ret {
-    if input.is_null()
-        || in_pos.is_null()
-        || *in_pos > in_size
-        || out.is_null()
-        || out_pos.is_null()
-        || *out_pos > out_size
-    {
+    let (input, in_size) = (input.as_ptr(), input.len());
+    let (out, out_size) = (out.as_mut_ptr(), out.len());
+    if *in_pos > in_size || *out_pos > out_size {
         return LZMA_PROG_ERROR;
     }
-    let mut next: lzma_next_coder = lzma_next_coder_s {
-        coder: core::ptr::null_mut(),
-        id: LZMA_VLI_UNKNOWN,
-        init: 0,
-        code: None,
-        end: None,
-        get_progress: None,
-        get_check: None,
-        memconfig: None,
-        update: None,
-        set_out_limit: None,
-    };
+    let mut next: lzma_next_coder = LZMA_NEXT_CODER_INIT;
     let ret: lzma_ret = lzma_raw_decoder_init(::core::ptr::addr_of_mut!(next), allocator, filters);
     if ret != LZMA_OK {
         return ret;
     }
-    debug_assert!(next.code.is_some());
-    let code = next.code.unwrap_unchecked();
     let in_start: size_t = *in_pos;
     let out_start: size_t = *out_pos;
-    let mut ret: lzma_ret = code(
-        next.coder,
+    let mut ret: lzma_ret = next.code(
         allocator,
         input,
         in_pos,
@@ -60,8 +44,7 @@ pub unsafe fn lzma_raw_buffer_decode(
             } else {
                 let mut tmp: [u8; 1] = [0; 1];
                 let mut tmp_pos: size_t = 0;
-                code(
-                    next.coder,
+                next.code(
                     allocator,
                     input,
                     in_pos,

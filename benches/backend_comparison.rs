@@ -20,12 +20,7 @@ use liblzma_sys::{
 };
 #[cfg(feature = "xz-core")]
 use xz_core::{
-    check::{crc32_fast::lzma_crc32, crc64_fast::lzma_crc64},
-    common::{
-        easy_buffer_encoder::lzma_easy_buffer_encode,
-        stream_buffer_decoder::lzma_stream_buffer_decode,
-        stream_buffer_encoder::lzma_stream_buffer_bound,
-    },
+    common::stream_buffer_encoder::lzma_stream_buffer_bound,
     types::{LZMA_CHECK_CRC64, LZMA_OK},
 };
 #[cfg(feature = "xz-sys")]
@@ -40,6 +35,78 @@ const BACKEND_NAME: &str = "xz-core";
 const BACKEND_NAME: &str = "liblzma-sys";
 #[cfg(feature = "xz-sys")]
 const BACKEND_NAME: &str = "xz-sys";
+
+/// What this passes for the default allocator.
+#[cfg(feature = "xz-core")]
+const DEFAULT_ALLOCATOR: xz_core::alloc::Allocator<'static> = xz_core::alloc::Allocator::GLOBAL;
+#[cfg(feature = "liblzma-sys")]
+const DEFAULT_ALLOCATOR: *const liblzma_sys::lzma_allocator = ptr::null();
+#[cfg(feature = "xz-sys")]
+const DEFAULT_ALLOCATOR: *const xz_sys::lzma_allocator = ptr::null();
+
+/// xz-core takes the buffer as a slice; the other two backends take a pointer
+/// and a size. These keep one shape for the shared benches below.
+#[cfg(feature = "xz-core")]
+unsafe fn lzma_crc32(buf: *const u8, size: usize, crc: u32) -> u32 {
+    xz_core::check::crc32_fast::crc32(unsafe { core::slice::from_raw_parts(buf, size) }, crc)
+}
+
+#[cfg(feature = "xz-core")]
+unsafe fn lzma_crc64(buf: *const u8, size: usize, crc: u64) -> u64 {
+    xz_core::check::crc64_fast::crc64(unsafe { core::slice::from_raw_parts(buf, size) }, crc)
+}
+
+/// xz-core takes slices; the other two backends take pointers and sizes. This keeps
+/// one shape for the shared benches below.
+#[cfg(feature = "xz-core")]
+unsafe fn lzma_easy_buffer_encode(
+    preset: u32,
+    check: xz_core::types::lzma_check,
+    allocator: xz_core::alloc::Allocator<'_>,
+    input: *const u8,
+    in_size: usize,
+    out: *mut u8,
+    out_pos: &mut usize,
+    out_size: usize,
+) -> xz_core::types::lzma_ret {
+    unsafe {
+        xz_core::common::easy_buffer_encoder::lzma_easy_buffer_encode(
+            preset,
+            check,
+            allocator,
+            core::slice::from_raw_parts(input, in_size),
+            core::slice::from_raw_parts_mut(out, out_size).into(),
+            out_pos,
+        )
+    }
+}
+
+/// xz-core takes the buffers as types of its own; the other two backends take pointers
+/// and sizes. This keeps one shape for the shared benches below.
+#[cfg(feature = "xz-core")]
+unsafe fn lzma_stream_buffer_decode(
+    memlimit: &mut u64,
+    flags: u32,
+    allocator: xz_core::alloc::Allocator<'_>,
+    input: *const u8,
+    in_pos: &mut usize,
+    in_size: usize,
+    out: *mut u8,
+    out_pos: &mut usize,
+    out_size: usize,
+) -> xz_core::types::lzma_ret {
+    unsafe {
+        xz_core::common::stream_buffer_decoder::lzma_stream_buffer_decode(
+            memlimit,
+            flags,
+            allocator,
+            core::slice::from_raw_parts(input, in_size).into(),
+            in_pos,
+            core::slice::from_raw_parts_mut(out, out_size).into(),
+            out_pos,
+        )
+    }
+}
 
 fn make_payload(size: usize) -> Vec<u8> {
     let mut x: u64 = 0x9E3779B97F4A7C15;
@@ -60,7 +127,7 @@ unsafe fn backend_encode(input: &[u8]) -> Vec<u8> {
     let ret = lzma_easy_buffer_encode(
         6,
         LZMA_CHECK_CRC64,
-        ptr::null(),
+        DEFAULT_ALLOCATOR,
         input.as_ptr(),
         input.len(),
         out.as_mut_ptr(),
@@ -80,7 +147,7 @@ unsafe fn backend_decode(compressed: &[u8], out_size: usize) -> Vec<u8> {
     let ret = lzma_stream_buffer_decode(
         &mut memlimit,
         0,
-        ptr::null(),
+        DEFAULT_ALLOCATOR,
         compressed.as_ptr(),
         &mut in_pos,
         compressed.len(),

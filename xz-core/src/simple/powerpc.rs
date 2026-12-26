@@ -1,3 +1,4 @@
+use crate::common::filter_chain::CoderChain;
 use crate::types::*;
 fn powerpc_code_impl(now_pos: u32, is_encoder: bool, buffer: &mut [u8]) -> size_t {
     let size = buffer.len() & !3;
@@ -48,8 +49,8 @@ unsafe fn powerpc_code(
 }
 unsafe fn powerpc_coder_init(
     next: *mut lzma_next_coder,
-    allocator: *const lzma_allocator,
-    filters: *const lzma_filter_info,
+    allocator: Allocator<'_>,
+    filters: CoderChain<'_>,
     is_encoder: bool,
 ) -> lzma_ret {
     lzma_simple_coder_init(
@@ -65,15 +66,15 @@ unsafe fn powerpc_coder_init(
 }
 pub(crate) unsafe fn lzma_simple_powerpc_encoder_init(
     next: *mut lzma_next_coder,
-    allocator: *const lzma_allocator,
-    filters: *const lzma_filter_info,
+    allocator: Allocator<'_>,
+    filters: CoderChain<'_>,
 ) -> lzma_ret {
     powerpc_coder_init(next, allocator, filters, true)
 }
 pub(crate) unsafe fn lzma_simple_powerpc_decoder_init(
     next: *mut lzma_next_coder,
-    allocator: *const lzma_allocator,
-    filters: *const lzma_filter_info,
+    allocator: Allocator<'_>,
+    filters: CoderChain<'_>,
 ) -> lzma_ret {
     powerpc_coder_init(next, allocator, filters, false)
 }

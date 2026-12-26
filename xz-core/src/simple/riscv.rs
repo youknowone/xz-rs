@@ -1,3 +1,4 @@
+use crate::common::filter_chain::CoderChain;
 use crate::types::*;
 #[inline]
 fn read32be(buf: &[u8; 4]) -> u32 {
@@ -118,8 +119,8 @@ unsafe fn riscv_encode(
 }
 pub(crate) unsafe fn lzma_simple_riscv_encoder_init(
     next: *mut lzma_next_coder,
-    allocator: *const lzma_allocator,
-    filters: *const lzma_filter_info,
+    allocator: Allocator<'_>,
+    filters: CoderChain<'_>,
 ) -> lzma_ret {
     lzma_simple_coder_init(
         next,
@@ -219,8 +220,8 @@ unsafe fn riscv_decode(
 }
 pub(crate) unsafe fn lzma_simple_riscv_decoder_init(
     next: *mut lzma_next_coder,
-    allocator: *const lzma_allocator,
-    filters: *const lzma_filter_info,
+    allocator: Allocator<'_>,
+    filters: CoderChain<'_>,
 ) -> lzma_ret {
     lzma_simple_coder_init(
         next,

@@ -1,3 +1,4 @@
+use crate::common::filter_chain::CoderChain;
 use crate::types::*;
 fn armthumb_code_impl(now_pos: u32, is_encoder: bool, buffer: &mut [u8]) -> size_t {
     if buffer.len() < 4 {
@@ -57,8 +58,8 @@ unsafe fn armthumb_code(
 }
 unsafe fn armthumb_coder_init(
     next: *mut lzma_next_coder,
-    allocator: *const lzma_allocator,
-    filters: *const lzma_filter_info,
+    allocator: Allocator<'_>,
+    filters: CoderChain<'_>,
     is_encoder: bool,
 ) -> lzma_ret {
     lzma_simple_coder_init(
@@ -74,15 +75,15 @@ unsafe fn armthumb_coder_init(
 }
 pub(crate) unsafe fn lzma_simple_armthumb_encoder_init(
     next: *mut lzma_next_coder,
-    allocator: *const lzma_allocator,
-    filters: *const lzma_filter_info,
+    allocator: Allocator<'_>,
+    filters: CoderChain<'_>,
 ) -> lzma_ret {
     armthumb_coder_init(next, allocator, filters, true)
 }
 pub(crate) unsafe fn lzma_simple_armthumb_decoder_init(
     next: *mut lzma_next_coder,
-    allocator: *const lzma_allocator,
-    filters: *const lzma_filter_info,
+    allocator: Allocator<'_>,
+    filters: CoderChain<'_>,
 ) -> lzma_ret {
     armthumb_coder_init(next, allocator, filters, false)
 }

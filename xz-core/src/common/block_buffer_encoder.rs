@@ -1,4 +1,7 @@
+use crate::buffer::OutBuf;
+use crate::common::filter_chain::FilterChain;
 use crate::types::*;
+use core::ptr::NonNull;
 pub const HEADERS_BOUND: u32 =
     1 + 1 + 2 * LZMA_VLI_BYTES_MAX + 3 + 4 + LZMA_CHECK_SIZE_MAX + 3 & !(3);
 fn lzma2_bound(uncompressed_size: u64) -> u64 {
@@ -24,15 +27,20 @@ pub fn lzma_block_buffer_bound64(uncompressed_size: u64) -> u64 {
     lzma2_size = (lzma2_size + 3) & !(3);
     HEADERS_BOUND as u64 + lzma2_size
 }
+fn size_t_bound_or_zero_with_max(ret: u64, size_max: u64) -> size_t {
+    if ret > size_max { 0 } else { ret as size_t }
+}
+fn size_t_bound_or_zero(ret: u64) -> size_t {
+    size_t_bound_or_zero_with_max(ret, size_t::MAX as u64)
+}
 pub fn lzma_block_buffer_bound(uncompressed_size: size_t) -> size_t {
     let ret: u64 = lzma_block_buffer_bound64(uncompressed_size as u64);
-    ret as size_t
+    size_t_bound_or_zero(ret)
 }
 unsafe fn block_encode_uncompressed(
-    block: *mut lzma_block,
-    input: *const u8,
-    in_size: size_t,
-    out: *mut u8,
+    block: &mut lzma_block,
+    input: &[u8],
+    out: NonNull<u8>,
     out_pos: *mut size_t,
     out_size: size_t,
 ) -> lzma_ret {
@@ -69,57 +77,59 @@ unsafe fn block_encode_uncompressed(
     filters[0].id = LZMA_FILTER_LZMA2;
     filters[0].options = ::core::ptr::addr_of_mut!(lzma2) as *mut c_void;
     filters[1].id = LZMA_VLI_UNKNOWN;
-    let filters_orig: *mut lzma_filter = (*block).filters;
-    (*block).filters = ::core::ptr::addr_of_mut!(filters) as *mut lzma_filter;
+    let filters_orig: *mut lzma_filter = block.filters;
+    block.filters = ::core::ptr::addr_of_mut!(filters) as *mut lzma_filter;
     if lzma_block_header_size(block) != LZMA_OK {
-        (*block).filters = filters_orig;
+        block.filters = filters_orig;
         return LZMA_PROG_ERROR;
     }
-    if ((out_size - *out_pos) as lzma_vli)
-        < (*block).header_size as lzma_vli + (*block).compressed_size
-    {
-        (*block).filters = filters_orig;
+    if ((out_size - *out_pos) as lzma_vli) < block.header_size as lzma_vli + block.compressed_size {
+        block.filters = filters_orig;
         return LZMA_BUF_ERROR;
     }
-    if lzma_block_header_encode(block, out.offset(*out_pos as isize)) != LZMA_OK {
-        (*block).filters = filters_orig;
+    // The slice covers the header only: the input may lie in the rest of the buffer.
+    if lzma_block_header_encode(
+        block,
+        c_slice_mut(out.add(*out_pos).as_ptr(), block.header_size as size_t),
+    ) != LZMA_OK
+    {
+        block.filters = filters_orig;
         return LZMA_PROG_ERROR;
     }
-    (*block).filters = filters_orig;
-    *out_pos += (*block).header_size as size_t;
+    block.filters = filters_orig;
+    *out_pos += block.header_size as size_t;
     let mut in_pos: size_t = 0;
     let mut control: u8 = 0x1 as u8;
-    while in_pos < in_size {
-        *out.offset(*out_pos as isize) = control;
+    while in_pos < input.len() {
+        *out.add(*out_pos).as_ptr() = control;
         *out_pos += 1;
         control = 0x2 as u8;
-        let copy_size: size_t = if in_size - in_pos < (1u32 << 16) as size_t {
-            in_size - in_pos
+        let copy_size: size_t = if input.len() - in_pos < (1u32 << 16) as size_t {
+            input.len() - in_pos
         } else {
             (1u32 << 16) as size_t
         };
-        *out.offset(*out_pos as isize) = ((copy_size - 1) >> 8) as u8;
+        *out.add(*out_pos).as_ptr() = ((copy_size - 1) >> 8) as u8;
         *out_pos += 1;
-        *out.offset(*out_pos as isize) = ((copy_size - 1) & 0xff) as u8;
+        *out.add(*out_pos).as_ptr() = ((copy_size - 1) & 0xff) as u8;
         *out_pos += 1;
         core::ptr::copy_nonoverlapping(
-            input.offset(in_pos as isize) as *const u8,
-            out.offset(*out_pos as isize) as *mut u8,
+            input.as_ptr().add(in_pos),
+            out.add(*out_pos).as_ptr(),
             copy_size,
         );
         in_pos += copy_size;
         *out_pos += copy_size;
     }
-    *out.offset(*out_pos as isize) = 0;
+    *out.add(*out_pos).as_ptr() = 0;
     *out_pos += 1;
     LZMA_OK
 }
 unsafe fn block_encode_normal(
-    block: *mut lzma_block,
-    allocator: *const lzma_allocator,
-    input: *const u8,
-    in_size: size_t,
-    out: *mut u8,
+    block: &mut lzma_block,
+    allocator: Allocator<'_>,
+    input: &[u8],
+    out: NonNull<u8>,
     out_pos: *mut size_t,
     mut out_size: size_t,
 ) -> lzma_ret {
@@ -127,53 +137,45 @@ unsafe fn block_encode_normal(
     if ret_ != LZMA_OK {
         return ret_;
     }
-    if out_size - *out_pos <= (*block).header_size as size_t {
+    if out_size - *out_pos <= block.header_size as size_t {
         return LZMA_BUF_ERROR;
     }
     let out_start: size_t = *out_pos;
-    *out_pos += (*block).header_size as size_t;
-    if (out_size - *out_pos) as lzma_vli > (*block).compressed_size {
-        out_size = (*out_pos as lzma_vli + (*block).compressed_size) as size_t;
+    *out_pos += block.header_size as size_t;
+    if (out_size - *out_pos) as lzma_vli > block.compressed_size {
+        out_size = (*out_pos as lzma_vli + block.compressed_size) as size_t;
     }
-    let mut raw_encoder: lzma_next_coder = lzma_next_coder_s {
-        coder: core::ptr::null_mut(),
-        id: LZMA_VLI_UNKNOWN,
-        init: 0,
-        code: None,
-        end: None,
-        get_progress: None,
-        get_check: None,
-        memconfig: None,
-        update: None,
-        set_out_limit: None,
-    };
+    let mut raw_encoder: lzma_next_coder = LZMA_NEXT_CODER_INIT;
     let mut ret: lzma_ret = lzma_raw_encoder_init(
         ::core::ptr::addr_of_mut!(raw_encoder),
         allocator,
-        (*block).filters,
+        FilterChain::from_ptr(NonNull::new_unchecked(block.filters)),
     );
     if ret == LZMA_OK {
         let mut in_pos: size_t = 0;
-        ret = match raw_encoder.code {
-            Some(code) => code(
-                raw_encoder.coder,
+        ret = if raw_encoder.coder.is_some() {
+            raw_encoder.code(
                 allocator,
-                input,
+                input.as_ptr(),
                 ::core::ptr::addr_of_mut!(in_pos),
-                in_size,
-                out,
+                input.len(),
+                out.as_ptr(),
                 out_pos,
                 out_size,
                 LZMA_FINISH,
-            ),
-            None => LZMA_PROG_ERROR,
+            )
+        } else {
+            LZMA_PROG_ERROR
         };
     }
     lzma_next_end(::core::ptr::addr_of_mut!(raw_encoder), allocator);
     if ret == LZMA_STREAM_END {
-        (*block).compressed_size =
-            (*out_pos - (out_start + (*block).header_size as size_t)) as lzma_vli;
-        ret = lzma_block_header_encode(block, out.offset(out_start as isize));
+        block.compressed_size = (*out_pos - (out_start + block.header_size as size_t)) as lzma_vli;
+        // As in block_encode_uncompressed, the slice covers the header only.
+        ret = lzma_block_header_encode(
+            block,
+            c_slice_mut(out.add(out_start).as_ptr(), block.header_size as size_t),
+        );
         if ret != LZMA_OK {
             ret = LZMA_PROG_ERROR;
         }
@@ -186,60 +188,55 @@ unsafe fn block_encode_normal(
     ret
 }
 unsafe fn block_buffer_encode(
-    block: *mut lzma_block,
-    allocator: *const lzma_allocator,
-    input: *const u8,
-    in_size: size_t,
-    out: *mut u8,
+    block: &mut lzma_block,
+    allocator: Allocator<'_>,
+    input: &[u8],
+    out: NonNull<u8>,
     out_pos: *mut size_t,
     mut out_size: size_t,
     try_to_compress: bool,
 ) -> lzma_ret {
-    if block.is_null()
-        || input.is_null() && in_size != 0
-        || out.is_null()
-        || out_pos.is_null()
-        || *out_pos > out_size
+    if *out_pos > out_size {
+        return LZMA_PROG_ERROR;
+    }
+    if block.version > 1 {
+        return LZMA_OPTIONS_ERROR;
+    }
+    if block.check as c_uint > LZMA_CHECK_ID_MAX as c_uint
+        || try_to_compress && block.filters.is_null()
     {
         return LZMA_PROG_ERROR;
     }
-    if (*block).version > 1 {
-        return LZMA_OPTIONS_ERROR;
-    }
-    if (*block).check > LZMA_CHECK_ID_MAX || try_to_compress && (*block).filters.is_null() {
-        return LZMA_PROG_ERROR;
-    }
-    if lzma_check_is_supported((*block).check) == 0 {
+    if lzma_check_is_supported(block.check) == 0 {
         return LZMA_UNSUPPORTED_CHECK;
     }
     out_size -= (out_size - *out_pos) & 3;
-    let check_size: size_t = lzma_check_size((*block).check) as size_t;
+    let check_size: size_t = lzma_check_size(block.check) as size_t;
     if out_size - *out_pos <= check_size {
         return LZMA_BUF_ERROR;
     }
     out_size -= check_size;
-    (*block).uncompressed_size = in_size as lzma_vli;
-    (*block).compressed_size = lzma2_bound(in_size as u64) as lzma_vli;
-    if (*block).compressed_size == 0 {
+    block.uncompressed_size = input.len() as lzma_vli;
+    block.compressed_size = lzma2_bound(input.len() as u64) as lzma_vli;
+    if block.compressed_size == 0 {
         return LZMA_DATA_ERROR;
     }
     let mut ret: lzma_ret = LZMA_BUF_ERROR;
     if try_to_compress {
-        ret = block_encode_normal(block, allocator, input, in_size, out, out_pos, out_size);
+        ret = block_encode_normal(block, allocator, input, out, out_pos, out_size);
     }
     if ret != LZMA_OK {
         if ret != LZMA_BUF_ERROR {
             return ret;
         }
-        let ret_: lzma_ret =
-            block_encode_uncompressed(block, input, in_size, out, out_pos, out_size);
+        let ret_: lzma_ret = block_encode_uncompressed(block, input, out, out_pos, out_size);
         if ret_ != LZMA_OK {
             return ret_;
         }
     }
-    let mut i: size_t = (*block).compressed_size as size_t;
+    let mut i: size_t = block.compressed_size as size_t;
     while i & 3 != 0 {
-        *out.offset(*out_pos as isize) = 0;
+        *out.add(*out_pos).as_ptr() = 0;
         *out_pos += 1;
         i += 1;
     }
@@ -248,57 +245,91 @@ unsafe fn block_buffer_encode(
             buffer: lzma_check_state_buffer { u8_0: [0; 64] },
             state: lzma_check_state_inner { crc32: 0 },
         };
-        lzma_check_init(::core::ptr::addr_of_mut!(check), (*block).check);
+        lzma_check_init(::core::ptr::addr_of_mut!(check), block.check);
         lzma_check_update(
             ::core::ptr::addr_of_mut!(check),
-            (*block).check,
-            input,
-            in_size,
+            block.check,
+            input.as_ptr(),
+            input.len(),
         );
-        lzma_check_finish(::core::ptr::addr_of_mut!(check), (*block).check);
+        lzma_check_finish(::core::ptr::addr_of_mut!(check), block.check);
         core::ptr::copy_nonoverlapping(
             ::core::ptr::addr_of_mut!(check.buffer.u8_0) as *const u8,
-            ::core::ptr::addr_of_mut!((*block).raw_check) as *mut u8,
+            ::core::ptr::addr_of_mut!(block.raw_check) as *mut u8,
             check_size,
         );
         core::ptr::copy_nonoverlapping(
             ::core::ptr::addr_of_mut!(check.buffer.u8_0) as *const u8,
-            out.offset(*out_pos as isize) as *mut u8,
+            out.add(*out_pos).as_ptr(),
             check_size,
         );
         *out_pos += check_size;
     }
     LZMA_OK
 }
+/// # Safety
+/// `block.filters` must be NULL or a chain that `LZMA_VLI_UNKNOWN` ends.
+#[inline(always)]
 pub unsafe fn lzma_block_buffer_encode(
-    block: *mut lzma_block,
-    allocator: *const lzma_allocator,
-    input: *const u8,
-    in_size: size_t,
-    out: *mut u8,
-    out_pos: *mut size_t,
-    out_size: size_t,
-) -> lzma_ret {
-    block_buffer_encode(
-        block, allocator, input, in_size, out, out_pos, out_size, true,
-    )
-}
-pub unsafe fn lzma_block_uncomp_encode(
-    block: *mut lzma_block,
-    input: *const u8,
-    in_size: size_t,
-    out: *mut u8,
-    out_pos: *mut size_t,
-    out_size: size_t,
+    block: &mut lzma_block,
+    allocator: Allocator<'_>,
+    input: &[u8],
+    out: OutBuf<'_>,
+    out_pos: &mut size_t,
 ) -> lzma_ret {
     block_buffer_encode(
         block,
-        core::ptr::null(),
+        allocator,
         input,
-        in_size,
-        out,
+        out.as_non_null(),
         out_pos,
-        out_size,
+        out.len(),
+        true,
+    )
+}
+/// `block.filters` is not used.
+#[inline(always)]
+pub unsafe fn lzma_block_uncomp_encode(
+    block: &mut lzma_block,
+    input: &[u8],
+    out: OutBuf<'_>,
+    out_pos: &mut size_t,
+) -> lzma_ret {
+    block_buffer_encode(
+        block,
+        Allocator::GLOBAL,
+        input,
+        out.as_non_null(),
+        out_pos,
+        out.len(),
         false,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{size_t_bound_or_zero, size_t_bound_or_zero_with_max};
+    use crate::types::{
+        COMPRESSED_SIZE_MAX, LZMA_BLOCK_HEADER_SIZE_MAX, LZMA_CHECK_SIZE_MAX, LZMA_VLI_MAX, size_t,
+    };
+
+    #[test]
+    fn compressed_size_max_matches_c_masking() {
+        assert_eq!(
+            COMPRESSED_SIZE_MAX,
+            (LZMA_VLI_MAX - LZMA_BLOCK_HEADER_SIZE_MAX as u64 - LZMA_CHECK_SIZE_MAX as u64) & !3u64
+        );
+        assert_eq!(COMPRESSED_SIZE_MAX & 3, 0);
+    }
+
+    #[test]
+    fn block_buffer_bound_rejects_values_over_size_t_max() {
+        assert_eq!(size_t_bound_or_zero(123), 123 as size_t);
+
+        let simulated_32_bit_size_max = u32::MAX as u64;
+        assert_eq!(
+            size_t_bound_or_zero_with_max(simulated_32_bit_size_max + 1, simulated_32_bit_size_max),
+            0
+        );
+    }
 }

@@ -1,39 +1,38 @@
+use crate::common::filter_chain::CoderChain;
 use crate::types::*;
-unsafe fn delta_coder_end(coder_ptr: *mut c_void, allocator: *const lzma_allocator) {
-    let coder: *mut lzma_delta_coder = coder_ptr as *mut lzma_delta_coder;
-    lzma_next_end(::core::ptr::addr_of_mut!((*coder).next), allocator);
-    crate::alloc::internal_free(coder, allocator);
+/// The two delta coders share one state and differ only in `code`, so each
+/// wraps the state in its own type.
+pub(crate) trait DeltaCoder: NextCoder + 'static {
+    fn wrap(coder: lzma_delta_coder) -> Self;
+    fn delta(&mut self) -> &mut lzma_delta_coder;
 }
-pub unsafe fn lzma_delta_coder_init(
+pub(crate) unsafe fn delta_coder_end(coder: &mut lzma_delta_coder, allocator: Allocator<'_>) {
+    lzma_next_end(::core::ptr::addr_of_mut!(coder.next), allocator);
+}
+pub(crate) unsafe fn lzma_delta_coder_init<T: DeltaCoder>(
     next: *mut lzma_next_coder,
-    allocator: *const lzma_allocator,
-    filters: *const lzma_filter_info,
+    allocator: Allocator<'_>,
+    filters: CoderChain<'_>,
 ) -> lzma_ret {
-    let mut coder: *mut lzma_delta_coder = (*next).coder as *mut lzma_delta_coder;
-    if coder.is_null() {
-        coder = crate::alloc::internal_alloc_object::<lzma_delta_coder>(allocator);
-        if coder.is_null() {
+    let mut wrapper: *mut T = (*next).coder_as::<T>();
+    if wrapper.is_null() {
+        wrapper = crate::alloc::internal_alloc_object::<T>(allocator);
+        if wrapper.is_null() {
             return LZMA_MEM_ERROR;
         }
-        (*next).coder = coder as *mut c_void;
-        (*next).end = Some(delta_coder_end as unsafe fn(*mut c_void, *const lzma_allocator) -> ());
-        (*coder).next = lzma_next_coder_s {
-            coder: core::ptr::null_mut(),
-            id: LZMA_VLI_UNKNOWN,
-            init: 0,
-            code: None,
-            end: None,
-            get_progress: None,
-            get_check: None,
-            memconfig: None,
-            update: None,
-            set_out_limit: None,
-        };
+        (*next).set_coder(wrapper);
+        wrapper.write(T::wrap(lzma_delta_coder {
+            next: LZMA_NEXT_CODER_INIT,
+            distance: 0,
+            pos: 0,
+            history: [0; LZMA_DELTA_DIST_MAX as usize],
+        }));
     }
-    if lzma_delta_coder_memusage((*filters).options) == UINT64_MAX {
+    let coder: *mut lzma_delta_coder = (*wrapper).delta();
+    if lzma_delta_coder_memusage(filters.first().options) == UINT64_MAX {
         return LZMA_OPTIONS_ERROR;
     }
-    let opt: *const lzma_options_delta = (*filters).options as *const lzma_options_delta;
+    let opt: *const lzma_options_delta = filters.first().options as *const lzma_options_delta;
     (*coder).distance = (*opt).dist as size_t;
     (*coder).pos = 0;
     core::ptr::write_bytes(
@@ -44,7 +43,7 @@ pub unsafe fn lzma_delta_coder_init(
     lzma_next_filter_init(
         ::core::ptr::addr_of_mut!((*coder).next),
         allocator,
-        filters.offset(1),
+        filters.rest(),
     )
 }
 pub(crate) unsafe fn lzma_delta_coder_memusage(options: *const c_void) -> u64 {

@@ -1,9 +1,10 @@
 #[cfg(feature = "custom_allocator")]
 pub use crate::alloc::{lzma_alloc, lzma_alloc_zero, lzma_free};
+use crate::common::filter_chain::{CoderChain, FilterChain};
 use crate::types::*;
 pub const LZMA_VERSION_MAJOR: u32 = 5;
 pub const LZMA_VERSION_MINOR: u32 = 8;
-pub const LZMA_VERSION_PATCH: u32 = 3;
+pub const LZMA_VERSION_PATCH: u32 = 5;
 pub const LZMA_VERSION_STABILITY: u32 = LZMA_VERSION_STABILITY_STABLE;
 pub const LZMA_VERSION_STABILITY_STABLE: u32 = 2;
 pub const LZMA_VERSION: c_uint = LZMA_VERSION_MAJOR * 10000000
@@ -15,22 +16,22 @@ pub fn lzma_version_number() -> u32 {
     LZMA_VERSION as u32
 }
 pub fn lzma_version_string() -> *const c_char {
-    crate::c_str!("5.8.3")
+    crate::c_str!("5.8.5")
 }
 #[inline]
-pub unsafe fn lzma_stream_allocator(strm: *const lzma_stream) -> *const lzma_allocator {
+pub fn lzma_stream_allocator(strm: &lzma_stream) -> Allocator<'_> {
     #[cfg(feature = "custom_allocator")]
     {
-        unsafe { (*strm).allocator }
+        Allocator::from_stream(strm.allocator)
     }
     #[cfg(not(feature = "custom_allocator"))]
     {
         let _ = strm;
-        core::ptr::null()
+        Allocator::GLOBAL
     }
 }
 #[inline]
-pub unsafe fn lzma_alloc_object<T>(allocator: *const lzma_allocator) -> *mut T {
+pub unsafe fn lzma_alloc_object<T>(allocator: Allocator<'_>) -> *mut T {
     debug_assert!(core::mem::align_of::<T>() <= 16);
     crate::alloc::internal_alloc_object::<T>(allocator)
 }
@@ -62,8 +63,8 @@ pub unsafe fn lzma_bufcpy(
     };
     if copy_size > 0 {
         core::ptr::copy_nonoverlapping(
-            input.offset(*in_pos as isize) as *const u8,
-            out.offset(*out_pos as isize) as *mut u8,
+            input.add(*in_pos) as *const u8,
+            out.add(*out_pos) as *mut u8,
             copy_size,
         );
     }
@@ -71,17 +72,35 @@ pub unsafe fn lzma_bufcpy(
     *out_pos += copy_size;
     copy_size
 }
+/// Frees what `next` holds unless `$func` set it up in an earlier call, and marks `next`
+/// as set up by `$func`. It does the work of the macro of that name in C.
+///
+/// Two mentions of a function may give two addresses in Rust. This takes the address from
+/// a `static`, where it is only made once. If two functions got the same address, they
+/// would have the same code and set up the same coder.
+macro_rules! lzma_next_coder_init {
+    ($func:path, $next:expr, $allocator:expr) => {{
+        static INIT: unsafe fn() =
+            unsafe { core::mem::transmute::<*const (), unsafe fn()>($func as *const ()) };
+        let init: uintptr_t = INIT as uintptr_t;
+        if init != (*$next).init {
+            lzma_next_end($next, $allocator);
+        }
+        (*$next).init = init;
+    }};
+}
+pub(crate) use lzma_next_coder_init;
 pub unsafe fn lzma_next_filter_init(
     next: *mut lzma_next_coder,
-    allocator: *const lzma_allocator,
-    filters: *const lzma_filter_info,
+    allocator: Allocator<'_>,
+    filters: CoderChain<'_>,
 ) -> lzma_ret {
-    if core::mem::transmute::<lzma_init_function, uintptr_t>((*filters).init) != (*next).init {
+    if core::mem::transmute::<lzma_init_function, uintptr_t>(filters.first().init) != (*next).init {
         lzma_next_end(next, allocator);
     }
-    (*next).init = core::mem::transmute::<lzma_init_function, uintptr_t>((*filters).init);
-    (*next).id = (*filters).id;
-    if let Some(init) = (*filters).init {
+    (*next).init = core::mem::transmute::<lzma_init_function, uintptr_t>(filters.first().init);
+    (*next).id = filters.first().id;
+    if let Some(init) = filters.first().init {
         init(next, allocator, filters)
     } else {
         LZMA_OK
@@ -89,67 +108,37 @@ pub unsafe fn lzma_next_filter_init(
 }
 pub unsafe fn lzma_next_filter_update(
     next: *mut lzma_next_coder,
-    allocator: *const lzma_allocator,
-    reversed_filters: *const lzma_filter,
+    allocator: Allocator<'_>,
+    reversed_filters: FilterChain<'_>,
 ) -> lzma_ret {
-    if (*reversed_filters).id != (*next).id {
+    if reversed_filters.first().id != (*next).id {
         return LZMA_PROG_ERROR;
     }
-    if (*reversed_filters).id == LZMA_VLI_UNKNOWN {
+    if reversed_filters.first().id == LZMA_VLI_UNKNOWN {
         return LZMA_OK;
     }
-    debug_assert!((*next).update.is_some());
-    let update = (*next).update.unwrap_unchecked();
-    update(
-        (*next).coder,
-        allocator,
-        core::ptr::null(),
-        reversed_filters,
-    )
+    (*next).update(allocator, FilterChain::EMPTY, reversed_filters)
 }
-pub unsafe fn lzma_next_end(next: *mut lzma_next_coder, allocator: *const lzma_allocator) {
+pub unsafe fn lzma_next_end(next: *mut lzma_next_coder, allocator: Allocator<'_>) {
     if (*next).init == 0 {
         return;
     }
-    if let Some(end) = (*next).end {
-        end((*next).coder, allocator);
-    } else {
-        crate::alloc::internal_free_untyped((*next).coder, allocator);
+    if let Some(mut coder) = (*next).coder {
+        coder.as_mut().end(allocator);
+        crate::alloc::internal_free_dyn(coder.as_ptr(), allocator);
     }
-    *next = lzma_next_coder_s {
-        coder: core::ptr::null_mut(),
-        id: LZMA_VLI_UNKNOWN,
-        init: 0,
-        code: None,
-        end: None,
-        get_progress: None,
-        get_check: None,
-        memconfig: None,
-        update: None,
-        set_out_limit: None,
-    };
+    *next = LZMA_NEXT_CODER_INIT;
 }
-pub unsafe fn lzma_strm_init(strm: *mut lzma_stream) -> lzma_ret {
-    if strm.is_null() {
-        return LZMA_PROG_ERROR;
-    }
+pub unsafe fn lzma_strm_init(strm: &mut lzma_stream) -> lzma_ret {
+    // First, so that the totals are also zero if the initialisation fails.
+    (*strm).total_in = 0;
+    (*strm).total_out = 0;
     if (*strm).internal.is_null() {
         (*strm).internal = lzma_alloc_object::<lzma_internal>(lzma_stream_allocator(strm));
         if (*strm).internal.is_null() {
             return LZMA_MEM_ERROR;
         }
-        (*(*strm).internal).next = lzma_next_coder_s {
-            coder: core::ptr::null_mut(),
-            id: LZMA_VLI_UNKNOWN,
-            init: 0,
-            code: None,
-            end: None,
-            get_progress: None,
-            get_check: None,
-            memconfig: None,
-            update: None,
-            set_out_limit: None,
-        };
+        (*(*strm).internal).next = LZMA_NEXT_CODER_INIT;
     }
     core::ptr::write_bytes(
         ::core::ptr::addr_of_mut!((*(*strm).internal).supported_actions) as *mut u8,
@@ -159,16 +148,14 @@ pub unsafe fn lzma_strm_init(strm: *mut lzma_stream) -> lzma_ret {
     (*(*strm).internal).sequence = ISEQ_RUN;
     (*(*strm).internal).allow_buf_error = false;
     (*(*strm).internal).avail_in = 0;
-    (*strm).total_in = 0;
-    (*strm).total_out = 0;
     LZMA_OK
 }
-pub unsafe fn lzma_code(strm: *mut lzma_stream, action: lzma_action) -> lzma_ret {
+pub unsafe fn lzma_code(strm: &mut lzma_stream, action: lzma_action) -> lzma_ret {
     if (*strm).next_in.is_null() && (*strm).avail_in != 0
         || (*strm).next_out.is_null() && (*strm).avail_out != 0
         || (*strm).internal.is_null()
-        || (*(*strm).internal).next.code.is_none()
-        || action > LZMA_FULL_BARRIER
+        || (*(*strm).internal).next.coder.is_none()
+        || action as c_uint > LZMA_FULL_BARRIER as c_uint
         || !(*(*strm).internal).supported_actions[action as usize]
     {
         return LZMA_PROG_ERROR;
@@ -226,10 +213,7 @@ pub unsafe fn lzma_code(strm: *mut lzma_stream, action: lzma_action) -> lzma_ret
     }
     let mut in_pos: size_t = 0;
     let mut out_pos: size_t = 0;
-    debug_assert!((*(*strm).internal).next.code.is_some());
-    let code = (*(*strm).internal).next.code.unwrap_unchecked();
-    let mut ret: lzma_ret = code(
-        (*(*strm).internal).next.coder,
+    let mut ret: lzma_ret = (*(*strm).internal).next.code(
         lzma_stream_allocator(strm),
         (*strm).next_in,
         ::core::ptr::addr_of_mut!(in_pos),
@@ -240,12 +224,12 @@ pub unsafe fn lzma_code(strm: *mut lzma_stream, action: lzma_action) -> lzma_ret
         action,
     );
     if in_pos > 0 {
-        (*strm).next_in = (*strm).next_in.offset(in_pos as isize);
+        (*strm).next_in = (*strm).next_in.add(in_pos);
         (*strm).avail_in -= in_pos;
         (*strm).total_in = (*strm).total_in.wrapping_add(in_pos as u64);
     }
     if out_pos > 0 {
-        (*strm).next_out = (*strm).next_out.offset(out_pos as isize);
+        (*strm).next_out = (*strm).next_out.add(out_pos);
         (*strm).avail_out -= out_pos;
         (*strm).total_out = (*strm).total_out.wrapping_add(out_pos as u64);
     }
@@ -267,6 +251,9 @@ pub unsafe fn lzma_code(strm: *mut lzma_stream, action: lzma_action) -> lzma_ret
             ret = LZMA_OK;
         }
         12 => {
+            if let Some(seek_pos) = (*(*strm).internal).next.seek_pos() {
+                (*strm).seek_pos = seek_pos;
+            }
             (*(*strm).internal).allow_buf_error = false;
             if (*(*strm).internal).sequence == ISEQ_FINISH {
                 (*(*strm).internal).sequence = ISEQ_RUN;
@@ -292,8 +279,8 @@ pub unsafe fn lzma_code(strm: *mut lzma_stream, action: lzma_action) -> lzma_ret
     }
     ret
 }
-pub unsafe fn lzma_end(strm: *mut lzma_stream) {
-    if !strm.is_null() && !(*strm).internal.is_null() {
+pub unsafe fn lzma_end(strm: &mut lzma_stream) {
+    if !(*strm).internal.is_null() {
         lzma_next_end(
             ::core::ptr::addr_of_mut!((*(*strm).internal).next),
             lzma_stream_allocator(strm),
@@ -302,100 +289,60 @@ pub unsafe fn lzma_end(strm: *mut lzma_stream) {
         (*strm).internal = core::ptr::null_mut();
     }
 }
+/// # Safety
+/// `strm` may be zeroed, but if `internal` is set it must be the coder
+/// `lzma_strm_init` installed.
 pub unsafe fn lzma_get_progress(
-    strm: *mut lzma_stream,
-    progress_in: *mut u64,
-    progress_out: *mut u64,
+    strm: &mut lzma_stream,
+    progress_in: &mut u64,
+    progress_out: &mut u64,
 ) {
-    if strm.is_null() || (*strm).internal.is_null() {
-        if !progress_in.is_null() {
-            *progress_in = 0;
-        }
-        if !progress_out.is_null() {
-            *progress_out = 0;
-        }
-        return;
-    }
-
-    if let Some(get_progress) = (*(*strm).internal).next.get_progress {
-        get_progress((*(*strm).internal).next.coder, progress_in, progress_out);
+    let progress = if (*strm).internal.is_null() {
+        None
     } else {
-        *progress_in = (*strm).total_in;
-        *progress_out = (*strm).total_out;
+        (*(*strm).internal).next.get_progress()
+    };
+    match progress {
+        Some((i, o)) => {
+            *progress_in = i;
+            *progress_out = o;
+        }
+        None => {
+            *progress_in = (*strm).total_in;
+            *progress_out = (*strm).total_out;
+        }
     };
 }
-pub fn lzma_get_check(strm: *const lzma_stream) -> lzma_check {
+pub unsafe fn lzma_get_check(strm: &lzma_stream) -> lzma_check {
     unsafe {
-        if strm.is_null() || (*strm).internal.is_null() {
+        if (*strm).internal.is_null() {
             return LZMA_CHECK_NONE;
         }
-        if let Some(get_check) = (*(*strm).internal).next.get_check {
-            get_check((*(*strm).internal).next.coder)
-        } else {
-            LZMA_CHECK_NONE
-        }
+        (*(*strm).internal)
+            .next
+            .get_check()
+            .unwrap_or(LZMA_CHECK_NONE)
     }
 }
-pub fn lzma_memusage(strm: *const lzma_stream) -> u64 {
-    unsafe {
-        let mut memusage: u64 = 0;
-        let mut old_memlimit: u64 = 0;
-        if strm.is_null() || (*strm).internal.is_null() {
-            return 0;
-        }
-        let Some(memconfig) = (*(*strm).internal).next.memconfig else {
-            return 0;
-        };
-        if memconfig(
-            (*(*strm).internal).next.coder,
-            ::core::ptr::addr_of_mut!(memusage),
-            ::core::ptr::addr_of_mut!(old_memlimit),
-            0,
-        ) != LZMA_OK
-        {
-            return 0;
-        }
-        memusage
-    }
+unsafe fn memusage_and_limit(strm: &lzma_stream) -> Option<(u64, u64)> {
+    unsafe { (*strm).internal.as_ref()?.next.memusage() }
 }
-pub fn lzma_memlimit_get(strm: *const lzma_stream) -> u64 {
-    unsafe {
-        let mut old_memlimit: u64 = 0;
-        let mut memusage: u64 = 0;
-        if strm.is_null() || (*strm).internal.is_null() {
-            return 0;
-        }
-        let Some(memconfig) = (*(*strm).internal).next.memconfig else {
-            return 0;
-        };
-        if memconfig(
-            (*(*strm).internal).next.coder,
-            ::core::ptr::addr_of_mut!(memusage),
-            ::core::ptr::addr_of_mut!(old_memlimit),
-            0,
-        ) != LZMA_OK
-        {
-            return 0;
-        }
-        old_memlimit
-    }
+pub unsafe fn lzma_memusage(strm: &lzma_stream) -> u64 {
+    unsafe { memusage_and_limit(strm) }.map_or(0, |(memusage, _)| memusage)
 }
-pub unsafe fn lzma_memlimit_set(strm: *mut lzma_stream, mut new_memlimit: u64) -> lzma_ret {
-    let mut old_memlimit: u64 = 0;
-    let mut memusage: u64 = 0;
-    if strm.is_null() || (*strm).internal.is_null() {
-        return LZMA_PROG_ERROR;
-    }
-    let Some(memconfig) = (*(*strm).internal).next.memconfig else {
-        return LZMA_PROG_ERROR;
-    };
+pub unsafe fn lzma_memlimit_get(strm: &lzma_stream) -> u64 {
+    unsafe { memusage_and_limit(strm) }.map_or(0, |(_, memlimit)| memlimit)
+}
+pub unsafe fn lzma_memlimit_set(strm: &mut lzma_stream, mut new_memlimit: u64) -> lzma_ret {
     if new_memlimit == 0 {
         new_memlimit = 1;
     }
-    memconfig(
-        (*(*strm).internal).next.coder,
-        ::core::ptr::addr_of_mut!(memusage),
-        ::core::ptr::addr_of_mut!(old_memlimit),
-        new_memlimit,
-    )
+    let Some((memusage, _)) = memusage_and_limit(strm) else {
+        return LZMA_PROG_ERROR;
+    };
+    if new_memlimit < memusage {
+        return LZMA_MEMLIMIT_ERROR;
+    }
+    (*(*strm).internal).next.set_memlimit(new_memlimit);
+    LZMA_OK
 }
